@@ -1,0 +1,45 @@
+export interface Item {
+  id: number;
+  chatId: number;
+  type: string; // event | task | idea | shopping
+  title: string;
+  start: number | null; // мс UTC
+  allDay: boolean;
+  durationMin: number | null;
+  travelMin: number | null;
+  recurrence: string; // "" | daily | weekdays | weekly
+  status: string; // active | done | deleted
+}
+
+export interface Reminder {
+  id: number;
+  itemId: number;
+  chatId: number;
+  occAt: number; // мс UTC: к какому повтору записи относится
+  fireAt: number; // мс UTC
+  kind: string; // prep | leave | start | nag
+  attempt: number;
+}
+
+export type NewReminder = Omit<Reminder, "id">;
+
+export interface DueReminder extends Reminder {
+  item: Item;
+  tz: number;
+}
+
+export interface UserRow {
+  chatId: number;
+  firstName: string;
+  tz: number; // минуты от UTC
+  digestMin: number;
+}
+
+export interface Button {
+  text: string;
+  callback_data: string;
+}
+
+export interface Keyboard {
+  inline_keyboard: Button[][];
+}

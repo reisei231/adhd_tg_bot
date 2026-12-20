@@ -1,5 +1,4 @@
-build/
 node_modules/
 .wrangler/
 .dev.vars
-env.sh
+worker-configuration.d.ts
