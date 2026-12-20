@@ -1,3 +1,8 @@
+/** Вид календаря: личный или рабочий. */
+export type CalKind = "personal" | "work";
+export const CAL_KINDS: CalKind[] = ["personal", "work"];
+export const isCalKind = (v: unknown): v is CalKind => v === "personal" || v === "work";
+
 export interface Item {
   id: number;
   chatId: number;
@@ -10,6 +15,9 @@ export interface Item {
   recurrence: string; // "" | daily | weekdays | weekly | nth:Д:Н
   status: string; // active | done | deleted
   source?: string; // bot | google | yandex — где запись появилась
+  cal?: CalKind; // личное или рабочее (по умолчанию личное)
+  gCal?: CalKind | null; // в каком календаре Google лежит связанное событие
+  yCal?: CalKind | null; // в каком Яндекс Календаре лежит связанное событие
   gId?: string | null; // id события в Google Календаре
   gState?: string | null; // "push" — изменение ещё не отправлено в Google
   yId?: string | null; // id события в Яндекс Календаре (UID или "UID|время" для экземпляра серии)
@@ -45,6 +53,7 @@ export interface UserRow {
 
 export interface YandexAccount {
   chatId: number;
+  kind: CalKind;
   login: string;
   password: string; // пароль приложения, зашифрован
   calUrl: string; // адрес календаря на caldav.yandex.ru
@@ -54,6 +63,7 @@ export interface YandexAccount {
 
 export interface GoogleAccount {
   chatId: number;
+  kind: CalKind;
   email: string;
   refreshToken: string; // зашифрован
   accessToken: string | null; // зашифрован

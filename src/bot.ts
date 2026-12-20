@@ -5,7 +5,7 @@ import { nextNag, nextOccurrence, planReminders, snoozeEvening } from "./remind.
 import { Store } from "./store.ts";
 import { DAY, HOUR, MINUTE, fmtTime, parseTZ, startOfDay, tzString } from "./time.ts";
 import { Telegram, type TgCallbackQuery, type TgMessage, type TgUpdate, type TgVoice } from "./tg.ts";
-import type { Item, Keyboard, NewReminder, UserRow } from "./types.ts";
+import { CAL_KINDS, isCalKind, type CalKind, type Item, type Keyboard, type NewReminder, type UserRow } from "./types.ts";
 import { LLM, STT } from "./yandex.ts";
 import { GoogleApi, Vault } from "./gapi.ts";
 import { GoogleRevoked, GoogleSync, type ConnectResult } from "./google.ts";
@@ -389,7 +389,7 @@ export class Bot {
     const user = await this.store.user(chatId);
     if (!user) return this.tg.answerCallback(q.id);
     const now = this.now();
-    const [op, arg = ""] = (q.data ?? "").split(":");
+    const [op, arg = "", arg2 = ""] = (q.data ?? "").split(":");
 
     switch (op) {
       case "x":
@@ -410,56 +410,41 @@ export class Bot {
         return;
       }
 
-      case "g": {
-        const g = await this.google();
-        if (!g) return this.tg.answerCallback(q.id);
-        if (arg === "off") {
-          await g.disconnect(chatId);
-          await this.tg.answerCallback(q.id, "Отключено");
-          await this.tg.edit(chatId, msg.message_id, "🔌 <b>Google Календарь отключён</b>\n\nСобытия из Google убрал из бота, доступ отозвал. Подключить снова — /google");
-          return;
-        }
-        if (arg === "sync") {
-          const acc = await this.store.googleAccount(chatId);
-          if (!acc) return this.tg.answerCallback(q.id, "Календарь не подключён");
-          await this.tg.answerCallback(q.id, "Синхронизирую…");
-          try {
-            await g.pushPending(chatId, 20);
-            const r = await g.pull(acc);
-            await this.tg.edit(chatId, msg.message_id, `🔄 <b>Синхронизировал</b>\n\nНовых событий: ${r.created} · изменилось: ${r.updated} · удалено: ${r.removed}`, googleKeyboard());
-          } catch (e) {
-            await this.googleFailed(chatId, e);
-          }
-          return;
-        }
-        return this.tg.answerCallback(q.id);
-      }
-
+      case "g":
       case "y": {
-        const y = await this.yandex();
-        if (!y) return this.tg.answerCallback(q.id);
-        if (arg === "off") {
-          await y.disconnect(chatId);
+        const isG = op === "g";
+        const svc = isG ? await this.google() : await this.yandex();
+        if (!svc) return this.tg.answerCallback(q.id);
+        if (arg === "off" && isCalKind(arg2)) {
+          await svc.disconnect(chatId, arg2);
           await this.tg.answerCallback(q.id, "Отключено");
-          await this.tg.edit(
-            chatId,
-            msg.message_id,
-            "🔌 <b>Яндекс Календарь отключён</b>\n\nСобытия из Яндекса убрал из бота. Пароль приложения удалён из базы — " +
-              "можешь удалить его и в <a href=\"https://id.yandex.ru/security/app-passwords\">Яндекс ID</a>. Подключить снова — /yandex",
-          );
+          const head = isG
+            ? `🔌 <b>Отключил ${KIND_LABEL[arg2]} Google Календарь</b>\nСобытия из него убрал из бота, доступ отозвал.`
+            : `🔌 <b>Отключил ${KIND_LABEL[arg2]} Яндекс Календарь</b>\nСобытия из него убрал из бота, пароль удалил из базы. ` +
+              `Сам пароль приложения можно удалить в <a href="https://id.yandex.ru/security/app-passwords">Яндекс ID</a>.`;
+          const panel = isG ? await this.googlePanel(user, head) : await this.yandexPanel(user, head);
+          await this.tg.edit(chatId, msg.message_id, panel.text, panel.keyboard);
           return;
         }
         if (arg === "sync") {
-          const acc = await this.store.yandexAccount(chatId);
-          if (!acc) return this.tg.answerCallback(q.id, "Календарь не подключён");
           await this.tg.answerCallback(q.id, "Синхронизирую…");
+          const total = { created: 0, updated: 0, removed: 0 };
           try {
-            await y.pushPending(chatId, 20);
-            const r = await y.pull(acc);
-            await this.tg.edit(chatId, msg.message_id, `🔄 <b>Синхронизировал</b>\n\nНовых событий: ${r.created} · изменилось: ${r.updated} · удалено: ${r.removed}`, yandexKeyboard());
+            if (isG) {
+              const g = svc as GoogleSync;
+              await g.pushPending(chatId, 20);
+              for (const acc of await this.store.googleAccounts(chatId)) addStats(total, await g.pull(acc));
+            } else {
+              const y = svc as YandexSync;
+              await y.pushPending(chatId, 20);
+              for (const acc of await this.store.yandexAccounts(chatId)) addStats(total, await y.pull(acc));
+            }
           } catch (e) {
             await this.calendarFailed(chatId, e);
           }
+          const head = `🔄 <b>Синхронизировал</b>\nНовых событий: ${total.created} · изменилось: ${total.updated} · удалено: ${total.removed}`;
+          const panel = isG ? await this.googlePanel(user, head) : await this.yandexPanel(user, head);
+          await this.tg.edit(chatId, msg.message_id, panel.text, panel.keyboard);
           return;
         }
         return this.tg.answerCallback(q.id);
@@ -621,34 +606,38 @@ export class Bot {
   }
 
   private async googleStatus(user: UserRow): Promise<void> {
-    const g = await this.google();
-    if (!g) {
+    if (!(await this.google())) {
       await this.tg.send(user.chatId, "📆 Google Календарь пока не настроен на этом боте.");
       return;
     }
-    const acc = await this.store.googleAccount(user.chatId);
-    if (!acc) {
-      const url = await g.authUrl(user.chatId, this.redirectUri);
-      await this.tg.send(
-        user.chatId,
-        "📆 <b>Google Календарь</b>\n\n" +
-          "После подключения:\n" +
-          "• дела и встречи из бота появятся в календаре;\n" +
-          "• события из календаря — в боте, с напоминаниями и кнопками;\n" +
-          "• правки и удаления синхронизируются в обе стороны.\n\n" +
-          "<i>Google может предупредить, что приложение не проверено, — это личный бот, так и должно быть. " +
-          "Нажми «Дополнительно» → «Перейти», затем отметь доступ к календарю.</i>\n\n" +
-          "Ссылка действует 30 минут.",
-        { inline_keyboard: [[{ text: "🔗 Подключить Google Календарь", url }]] },
+    const panel = await this.googlePanel(user);
+    await this.tg.send(user.chatId, panel.text, panel.keyboard);
+  }
+
+  /** Состояние личного и рабочего календаря с кнопками подключить/отключить. */
+  private async googlePanel(user: UserRow, head = "📆 <b>Google Календарь</b>"): Promise<{ text: string; keyboard: Keyboard }> {
+    const g = (await this.google())!;
+    const accs = await this.store.googleAccounts(user.chatId);
+    const lines: string[] = [];
+    const buttons = [];
+    for (const k of CAL_KINDS) {
+      const a = accs.find((x) => x.kind === k);
+      lines.push(accountLine(k, a ? a.email || "подключён" : null, a?.lastSync ?? 0, user.tz));
+      buttons.push(
+        a
+          ? { text: `🔌 Отключить ${KIND_LABEL[k]}`, callback_data: `g:off:${k}` }
+          : { text: `🔗 Подключить ${KIND_LABEL[k]}`, url: await g.authUrl(user.chatId, k, this.redirectUri) },
       );
-      return;
     }
-    const synced = acc.lastSync ? `последняя синхронизация в ${fmtTime(acc.lastSync, user.tz)}` : "ещё не синхронизировался";
-    await this.tg.send(
-      user.chatId,
-      `📆 <b>Google Календарь подключён</b>\n\n${acc.email ? `Аккаунт: ${esc(acc.email)}\n` : ""}Синхронизация каждые 5 минут, ${synced}.`,
-      googleKeyboard(),
-    );
+    let text = `${head}\n\n${lines.join("\n")}\n\n${CALENDAR_HINT}`;
+    if (accs.length < CAL_KINDS.length) {
+      text +=
+        "\n\n<i>Google может предупредить, что приложение не проверено, — это личный бот, так и должно быть. " +
+        "Нажми «Дополнительно» → «Перейти», затем отметь доступ к календарю. Ссылки действуют 30 минут.</i>";
+    }
+    const rows = [buttons];
+    if (accs.length) rows.push([{ text: "🔄 Синхронизировать", callback_data: "g:sync" }]);
+    return { text, keyboard: { inline_keyboard: rows } };
   }
 
   private async oauthCallback(url: URL): Promise<Response> {
@@ -674,16 +663,17 @@ export class Bot {
     const user = await this.store.user(r.chatId);
     const facts = [
       r.email ? `Аккаунт: ${esc(r.email)}` : "",
+      r.kind === "work" ? "Сюда пойдут рабочие дела и встречи 💼" : "Сюда пойдут личные дела и встречи",
       `Из Google на 2 недели вперёд: <b>${r.pulled.created}</b> ${plural(r.pulled.created, "событие", "события", "событий")}`,
       r.pushed ? `В Google отправил: <b>${r.pushed}</b> ${plural(r.pushed, "дело", "дела", "дел")}` : "",
     ].filter(Boolean);
-    let text = `✅ <b>Google Календарь подключён</b>\n\n${facts.join("\n")}\n\n<i>Дальше всё синхронизируется само каждые 5 минут.</i>`;
+    let text = `✅ <b>${cap(KIND_LABEL[r.kind])} Google Календарь подключён</b>\n\n${facts.join("\n")}\n\n<i>Дальше всё синхронизируется само каждые 5 минут.</i>`;
     const off = r.pulled.calTz ? zoneOffset(r.pulled.calTz, this.now()) : null;
     if (user && off !== null && off !== user.tz) {
       text += `\n\n🕐 В Google часовой пояс ${tzString(off)}, а в боте ${tzString(user.tz)}. Если нужно, поправь: <code>/tz ${tzString(off).replace("UTC", "")}</code>`;
     }
-    await this.tg.send(r.chatId, text, googleKeyboard());
-    return htmlPage("Готово!", "Google Календарь подключён. Можно вернуться в Telegram.");
+    await this.tg.send(r.chatId, text);
+    return htmlPage("Готово!", `${cap(KIND_LABEL[r.kind])} Google Календарь подключён. Можно вернуться в Telegram.`);
   }
 
   // ---------- Яндекс Календарь ----------
@@ -695,32 +685,38 @@ export class Bot {
   }
 
   private async yandexStatus(user: UserRow): Promise<void> {
-    const vault = this.vault();
-    if (!vault) {
+    if (!this.vault()) {
       await this.tg.send(user.chatId, "📆 Яндекс Календарь пока не настроен на этом боте.");
       return;
     }
-    const acc = await this.store.yandexAccount(user.chatId);
-    if (!acc) {
-      const state = await (await vault).signState(user.chatId, this.now() + 30 * MINUTE);
-      const url = `${this.origin}/yandex/connect?s=${encodeURIComponent(state)}`;
-      await this.tg.send(
-        user.chatId,
-        "📆 <b>Яндекс Календарь</b>\n\n" +
-          "После подключения дела из бота появятся в календаре, а события из календаря — в боте, с напоминаниями.\n\n" +
-          "У Яндекса нет входа «по кнопке» для календаря, поэтому нужен <b>пароль приложения</b> — отдельный пароль только для календаря. " +
-          "Основной пароль от Яндекса вводить не нужно.\n\n" +
-          "Пароль вводится на странице по кнопке, не в чат. Ссылка действует 30 минут.",
-        { inline_keyboard: [[{ text: "🔗 Подключить Яндекс Календарь", url }]] },
-      );
-      return;
+    const panel = await this.yandexPanel(user);
+    await this.tg.send(user.chatId, panel.text, panel.keyboard);
+  }
+
+  private async yandexPanel(user: UserRow, head = "📆 <b>Яндекс Календарь</b>"): Promise<{ text: string; keyboard: Keyboard }> {
+    const vault = (await this.vault())!;
+    const accs = await this.store.yandexAccounts(user.chatId);
+    const lines: string[] = [];
+    const buttons = [];
+    for (const k of CAL_KINDS) {
+      const a = accs.find((x) => x.kind === k);
+      lines.push(accountLine(k, a ? a.login : null, a?.lastSync ?? 0, user.tz));
+      if (a) {
+        buttons.push({ text: `🔌 Отключить ${KIND_LABEL[k]}`, callback_data: `y:off:${k}` });
+      } else {
+        const state = await vault.signState(user.chatId, this.now() + 30 * MINUTE, k);
+        buttons.push({ text: `🔗 Подключить ${KIND_LABEL[k]}`, url: `${this.origin}/yandex/connect?s=${encodeURIComponent(state)}` });
+      }
     }
-    const synced = acc.lastSync ? `последняя синхронизация в ${fmtTime(acc.lastSync, user.tz)}` : "ещё не синхронизировался";
-    await this.tg.send(
-      user.chatId,
-      `📆 <b>Яндекс Календарь подключён</b>\n\nАккаунт: ${esc(acc.login)}${acc.calName ? `\nКалендарь: ${esc(acc.calName)}` : ""}\nСинхронизация каждые 5 минут, ${synced}.`,
-      yandexKeyboard(),
-    );
+    let text = `${head}\n\n${lines.join("\n")}\n\n${CALENDAR_HINT}`;
+    if (accs.length < CAL_KINDS.length) {
+      text +=
+        "\n\n<i>Для подключения нужен пароль приложения «Календарь (CalDAV)» — не основной пароль от Яндекса. " +
+        "Его вводят на странице по кнопке, а не в чат. Ссылки действуют 30 минут.</i>";
+    }
+    const rows = [buttons];
+    if (accs.length) rows.push([{ text: "🔄 Синхронизировать", callback_data: "y:sync" }]);
+    return { text, keyboard: { inline_keyboard: rows } };
   }
 
   /** Форма ввода логина и пароля приложения (GET) и подключение (POST). */
@@ -730,22 +726,25 @@ export class Bot {
     const v = await vault;
     if (req.method !== "POST") {
       const state = url.searchParams.get("s") ?? "";
-      if ((await v.verifyState(state, this.now())) === null) return htmlPage("Ссылка устарела", "Получи новую командой /yandex в боте.");
-      return yandexForm(state);
+      const st = await v.readState(state, this.now());
+      if (!st) return htmlPage("Ссылка устарела", "Получи новую командой /yandex в боте.");
+      return yandexForm(state, kindOf(st.extra));
     }
     const form = await req.formData().catch(() => null);
     const state = String(form?.get("s") ?? "");
     const login = String(form?.get("login") ?? "").trim();
     const password = String(form?.get("password") ?? "");
-    const chatId = await v.verifyState(state, this.now());
+    const st = await v.readState(state, this.now());
+    const chatId = st?.chatId ?? null;
+    const kind = kindOf(st?.extra);
     if (chatId === null || !(await this.isAllowed(chatId)) || !(await this.store.user(chatId))) {
       return htmlPage("Ссылка устарела", "Получи новую командой /yandex в боте.");
     }
-    if (!login || !password) return yandexForm(state, "Заполни логин и пароль приложения.", login);
+    if (!login || !password) return yandexForm(state, kind, "Заполни логин и пароль приложения.", login);
     const y = (await this.yandex())!;
     let r: YandexConnect;
     try {
-      r = await y.connect(chatId, login, password);
+      r = await y.connect(chatId, kind, login, password);
     } catch (e) {
       console.error("yandex connect:", e);
       r = { ok: false, reason: "network" };
@@ -756,22 +755,25 @@ export class Bot {
         nocal: "Не нашёл в аккаунте календарь для событий.",
         network: "Не получилось связаться с Яндексом. Попробуй ещё раз через минуту.",
       }[r.reason];
-      return yandexForm(state, why, login);
+      return yandexForm(state, kind, why, login);
     }
     const facts = [
       r.calName ? `Календарь: ${esc(r.calName)}` : "",
+      kind === "work" ? "Сюда пойдут рабочие дела и встречи 💼" : "Сюда пойдут личные дела и встречи",
       `Из Яндекса на 2 недели вперёд: <b>${r.pulled.created}</b> ${plural(r.pulled.created, "событие", "события", "событий")}`,
       r.pushed ? `В Яндекс отправил: <b>${r.pushed}</b> ${plural(r.pushed, "дело", "дела", "дел")}` : "",
     ].filter(Boolean);
     await this.tg
-      .send(chatId, `✅ <b>Яндекс Календарь подключён</b>\n\n${facts.join("\n")}\n\n<i>Дальше всё синхронизируется само каждые 5 минут.</i>`, yandexKeyboard())
+      .send(chatId, `✅ <b>${cap(KIND_LABEL[kind])} Яндекс Календарь подключён</b>\n\n${facts.join("\n")}\n\n<i>Дальше всё синхронизируется само каждые 5 минут.</i>`)
       .catch((e) => console.error("tg:", e));
-    return yandexDone();
+    return yandexDone(kind);
   }
 
   private async calendarFailed(chatId: number, e: unknown): Promise<void> {
     if (e instanceof YandexRevoked) {
-      await this.tg.send(chatId, "🔌 Яндекс Календарь не принимает пароль — похоже, его удалили или сменили.\nПодключить заново — /yandex").catch(() => {});
+      await this.tg
+        .send(chatId, `🔌 ${cap(KIND_LABEL[e.kind])} Яндекс Календарь не принимает пароль — похоже, его удалили или сменили.\nПодключить заново — /yandex`)
+        .catch(() => {});
       return;
     }
     return this.googleFailed(chatId, e);
@@ -779,7 +781,7 @@ export class Bot {
 
   private async googleFailed(chatId: number, e: unknown): Promise<void> {
     if (e instanceof GoogleRevoked) {
-      await this.tg.send(chatId, "🔌 Доступ к Google Календарю пропал — похоже, его отозвали.\nПодключить заново — /google").catch(() => {});
+      await this.tg.send(chatId, `🔌 Доступ к ${KIND_GEN[e.kind]} Google Календарю пропал — похоже, его отозвали.\nПодключить заново — /google`).catch(() => {});
       return;
     }
     console.error(`google ${chatId}:`, e);
@@ -805,22 +807,23 @@ export function parseUsername(s: string): string | null {
   return m ? m[1].toLowerCase() : null;
 }
 
-function yandexKeyboard(): Keyboard {
-  return {
-    inline_keyboard: [[
-      { text: "🔄 Синхронизировать", callback_data: "y:sync" },
-      { text: "🔌 Отключить", callback_data: "y:off" },
-    ]],
-  };
+const KIND_LABEL: Record<CalKind, string> = { personal: "личный", work: "рабочий" };
+const KIND_GEN: Record<CalKind, string> = { personal: "личному", work: "рабочему" };
+const KIND_ICON: Record<CalKind, string> = { personal: "👤", work: "💼" };
+const kindOf = (v: unknown): CalKind => (isCalKind(v) ? v : "personal");
+
+const CALENDAR_HINT = "Рабочие дела и встречи бот кладёт в рабочий календарь, остальные — в личный. Синхронизация каждые 5 минут.";
+
+function accountLine(kind: CalKind, who: string | null, lastSync: number, tz: number): string {
+  const label = `${KIND_ICON[kind]} <b>${cap(KIND_LABEL[kind])}:</b>`;
+  if (who === null) return `${label} <i>не подключён</i>`;
+  return `${label} ${esc(who)}${lastSync ? ` · <i>синхр. в ${fmtTime(lastSync, tz)}</i>` : ""}`;
 }
 
-function googleKeyboard(): Keyboard {
-  return {
-    inline_keyboard: [[
-      { text: "🔄 Синхронизировать", callback_data: "g:sync" },
-      { text: "🔌 Отключить", callback_data: "g:off" },
-    ]],
-  };
+function addStats(total: { created: number; updated: number; removed: number }, r: { created: number; updated: number; removed: number }): void {
+  total.created += r.created;
+  total.updated += r.updated;
+  total.removed += r.removed;
 }
 
 function plural(n: number, one: string, few: string, many: string): string {

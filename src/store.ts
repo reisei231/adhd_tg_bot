@@ -1,7 +1,7 @@
 // Работа с D1. В базе время хранится в секундах (unix), в коде — в миллисекундах.
 // На бесплатном тарифе за один вызов не больше 50 запросов к базе; db.batch() считается одним.
 
-import type { DueReminder, GoogleAccount, Item, NewReminder, Reminder, UserRow, YandexAccount } from "./types.ts";
+import { isCalKind, type CalKind, type DueReminder, type GoogleAccount, type Item, type NewReminder, type Reminder, type UserRow, type YandexAccount } from "./types.ts";
 
 /** Какой внешний календарь: g — Google, y — Яндекс (префикс колонок g_* / y_*). */
 export type Ext = "g" | "y";
@@ -12,7 +12,7 @@ const toSec = (ms: number | null) => (ms === null ? null : Math.floor(ms / 1000)
 const toMs = (s: unknown) => (s === null || s === undefined ? null : Number(s) * 1000);
 const numOrNull = (v: unknown) => (v === null || v === undefined ? null : Number(v));
 
-const ITEM_COLS = "id, chat_id, type, title, start_at, all_day, duration_min, travel_min, recurrence, status, source, g_id, g_state, y_id, y_href, y_state";
+const ITEM_COLS = "id, chat_id, type, title, start_at, all_day, duration_min, travel_min, recurrence, status, source, g_id, g_state, y_id, y_href, y_state, cal, g_cal, y_cal";
 const USER_COLS = "chat_id, first_name, tz_offset_min, digest_min, EXISTS (SELECT 1 FROM google_accounts g WHERE g.chat_id = users.chat_id) AS google, EXISTS (SELECT 1 FROM yandex_accounts y WHERE y.chat_id = users.chat_id) AS yandex";
 
 function itemFromRow(r: Row): Item {
@@ -33,6 +33,9 @@ function itemFromRow(r: Row): Item {
     yId: (r.y_id as string | null) ?? null,
     yHref: (r.y_href as string | null) ?? null,
     yState: (r.y_state as string | null) ?? null,
+    cal: isCalKind(r.cal) ? r.cal : "personal",
+    gCal: isCalKind(r.g_cal) ? r.g_cal : null,
+    yCal: isCalKind(r.y_cal) ? r.y_cal : null,
   };
 }
 
@@ -93,10 +96,10 @@ export class Store {
   private insertItem(it: Item, now: number): D1PreparedStatement {
     return this.db
       .prepare(
-        `INSERT OR IGNORE INTO items (chat_id, type, title, start_at, all_day, duration_min, travel_min, recurrence, status, created_at, source, g_id, g_state, y_id, y_href, y_state)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT OR IGNORE INTO items (chat_id, type, title, start_at, all_day, duration_min, travel_min, recurrence, status, created_at, source, g_id, g_state, y_id, y_href, y_state, cal, g_cal, y_cal)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .bind(it.chatId, it.type, it.title, toSec(it.start), it.allDay ? 1 : 0, it.durationMin, it.travelMin, it.recurrence || null, toSec(now), it.source ?? "bot", it.gId ?? null, it.gState ?? null, it.yId ?? null, it.yHref ?? null, it.yState ?? null);
+      .bind(it.chatId, it.type, it.title, toSec(it.start), it.allDay ? 1 : 0, it.durationMin, it.travelMin, it.recurrence || null, toSec(now), it.source ?? "bot", it.gId ?? null, it.gState ?? null, it.yId ?? null, it.yHref ?? null, it.yState ?? null, it.cal ?? "personal", it.gCal ?? null, it.yCal ?? null);
   }
 
   async createItem(it: Item, now: number): Promise<Item> {
@@ -114,10 +117,10 @@ export class Store {
   private updateStmt(it: Item): D1PreparedStatement {
     return this.db
       .prepare(
-        `UPDATE items SET type = ?, title = ?, start_at = ?, all_day = ?, duration_min = ?, travel_min = ?, recurrence = ?, status = ?
+        `UPDATE items SET type = ?, title = ?, start_at = ?, all_day = ?, duration_min = ?, travel_min = ?, recurrence = ?, status = ?, cal = ?
          WHERE id = ? AND chat_id = ?`,
       )
-      .bind(it.type, it.title, toSec(it.start), it.allDay ? 1 : 0, it.durationMin, it.travelMin, it.recurrence || null, it.status, it.id, it.chatId);
+      .bind(it.type, it.title, toSec(it.start), it.allDay ? 1 : 0, it.durationMin, it.travelMin, it.recurrence || null, it.status, it.cal ?? "personal", it.id, it.chatId);
   }
 
   async updateItem(it: Item): Promise<void> {
@@ -257,14 +260,14 @@ export class Store {
   }
 
   /** При подключении календаря — будущие дела бота тоже отправить в Google. */
-  async markFuturePush(chatId: number, now: number, p: Ext = "g"): Promise<void> {
+  async markFuturePush(chatId: number, now: number, p: Ext, kind: CalKind): Promise<void> {
     await this.db
       .prepare(
         `UPDATE items SET ${p}_state = 'push'
-         WHERE chat_id = ? AND status = 'active' AND ${p}_id IS NULL AND source = 'bot'
+         WHERE chat_id = ? AND cal = ? AND status = 'active' AND ${p}_id IS NULL AND source = 'bot'
            AND type IN ('event', 'task') AND (start_at >= ? OR (recurrence IS NOT NULL AND start_at IS NOT NULL))`,
       )
-      .bind(chatId, toSec(now - 86_400_000))
+      .bind(chatId, kind, toSec(now - 86_400_000))
       .run();
   }
 
@@ -282,17 +285,24 @@ export class Store {
     return results.map((r) => ({ ...itemFromRow(r), tz: Number(r.tz) }));
   }
 
-  async setGoogleLink(id: number, gId: string | null, gState: string | null): Promise<void> {
-    await this.db.prepare("UPDATE items SET g_id = ?, g_state = ? WHERE id = ?").bind(gId, gState, id).run();
+  /** Связь с событием Google. gCal — в каком (личном/рабочем) календаре оно лежит. */
+  async setGoogleLink(id: number, gId: string | null, gState: string | null, gCal: CalKind | null): Promise<void> {
+    await this.db.prepare("UPDATE items SET g_id = ?, g_state = ?, g_cal = ? WHERE id = ?").bind(gId, gState, gId ? gCal : null, id).run();
   }
 
   /** Связать запись бота с найденным событием Google (если связь ещё не записана). */
-  async linkIfMissing(chatId: number, id: number, extId: string, p: Ext = "g"): Promise<void> {
-    await this.db.prepare(`UPDATE items SET ${p}_id = ? WHERE id = ? AND chat_id = ? AND ${p}_id IS NULL`).bind(extId, id, chatId).run();
+  async linkIfMissing(chatId: number, id: number, extId: string, p: Ext, kind: CalKind): Promise<void> {
+    await this.db
+      .prepare(`UPDATE items SET ${p}_id = ?, ${p}_cal = ? WHERE id = ? AND chat_id = ? AND ${p}_id IS NULL`)
+      .bind(extId, kind, id, chatId)
+      .run();
   }
 
-  async setYandexLink(id: number, yId: string | null, yHref: string | null, yState: string | null): Promise<void> {
-    await this.db.prepare("UPDATE items SET y_id = ?, y_href = ?, y_state = ? WHERE id = ?").bind(yId, yHref, yState, id).run();
+  async setYandexLink(id: number, yId: string | null, yHref: string | null, yState: string | null, yCal: CalKind | null): Promise<void> {
+    await this.db
+      .prepare("UPDATE items SET y_id = ?, y_href = ?, y_state = ?, y_cal = ? WHERE id = ?")
+      .bind(yId, yId ? yHref : null, yState, yId ? yCal : null, id)
+      .run();
   }
 
   /** href событий из Яндекса (у новых записей они известны только после загрузки). */
@@ -302,9 +312,14 @@ export class Store {
     await this.db.batch(pairs.map((x) => stmt.bind(x.href, x.id)));
   }
 
-  async yandexAccount(chatId: number): Promise<YandexAccount | null> {
-    const r = await this.db.prepare("SELECT * FROM yandex_accounts WHERE chat_id = ?").bind(chatId).first<Row>();
+  async yandexAccount(chatId: number, kind: CalKind): Promise<YandexAccount | null> {
+    const r = await this.db.prepare("SELECT * FROM yandex_accounts WHERE chat_id = ? AND kind = ?").bind(chatId, kind).first<Row>();
     return r ? yandexFromRow(r) : null;
+  }
+
+  async yandexAccounts(chatId: number): Promise<YandexAccount[]> {
+    const { results } = await this.db.prepare("SELECT * FROM yandex_accounts WHERE chat_id = ? ORDER BY kind").bind(chatId).all<Row>();
+    return results.map(yandexFromRow);
   }
 
   async staleYandex(before: number, limit: number): Promise<YandexAccount[]> {
@@ -318,39 +333,55 @@ export class Store {
   async saveYandex(a: YandexAccount, now: number): Promise<void> {
     await this.db
       .prepare(
-        `INSERT INTO yandex_accounts (chat_id, login, password, cal_url, cal_name, last_sync, connected_at) VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (chat_id) DO UPDATE SET login = excluded.login, password = excluded.password, cal_url = excluded.cal_url,
+        `INSERT INTO yandex_accounts (chat_id, kind, login, password, cal_url, cal_name, last_sync, connected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (chat_id, kind) DO UPDATE SET login = excluded.login, password = excluded.password, cal_url = excluded.cal_url,
            cal_name = excluded.cal_name, last_sync = excluded.last_sync`,
       )
-      .bind(a.chatId, a.login, a.password, a.calUrl, a.calName, toSec(a.lastSync), toSec(now))
+      .bind(a.chatId, a.kind, a.login, a.password, a.calUrl, a.calName, toSec(a.lastSync), toSec(now))
       .run();
   }
 
-  async touchYandex(chatId: number, now: number): Promise<void> {
-    await this.db.prepare("UPDATE yandex_accounts SET last_sync = ? WHERE chat_id = ?").bind(toSec(now), chatId).run();
+  async touchYandex(chatId: number, kind: CalKind, now: number): Promise<void> {
+    await this.db.prepare("UPDATE yandex_accounts SET last_sync = ? WHERE chat_id = ? AND kind = ?").bind(toSec(now), chatId, kind).run();
   }
 
-  async removeYandex(chatId: number): Promise<void> {
-    await this.db.batch([
-      this.db.prepare("DELETE FROM yandex_accounts WHERE chat_id = ?").bind(chatId),
-      this.db.prepare("DELETE FROM reminders WHERE sent = 0 AND item_id IN (SELECT id FROM items WHERE chat_id = ? AND source = 'yandex')").bind(chatId),
-      this.db.prepare("UPDATE items SET status = 'deleted' WHERE chat_id = ? AND source = 'yandex' AND status = 'active'").bind(chatId),
-      this.db.prepare("UPDATE items SET y_id = NULL, y_href = NULL, y_state = NULL WHERE chat_id = ? AND (y_id IS NOT NULL OR y_state IS NOT NULL)").bind(chatId),
-    ]);
+  async removeYandex(chatId: number, kind: CalKind): Promise<void> {
+    await this.db.batch(this.unlinkStmts("yandex", "y", chatId, kind));
+  }
+
+  /** Отключение аккаунта: удалить его, события из него и пометки синхронизации записей, связанных с ним. */
+  private unlinkStmts(source: "google" | "yandex", p: Ext, chatId: number, kind: CalKind): D1PreparedStatement[] {
+    const table = source === "google" ? "google_accounts" : "yandex_accounts";
+    const extra = p === "y" ? ", y_href = NULL" : "";
+    return [
+      this.db.prepare(`DELETE FROM ${table} WHERE chat_id = ? AND kind = ?`).bind(chatId, kind),
+      this.db
+        .prepare(`DELETE FROM reminders WHERE sent = 0 AND item_id IN (SELECT id FROM items WHERE chat_id = ? AND source = ? AND cal = ?)`)
+        .bind(chatId, source, kind),
+      this.db.prepare("UPDATE items SET status = 'deleted' WHERE chat_id = ? AND source = ? AND cal = ? AND status = 'active'").bind(chatId, source, kind),
+      this.db
+        .prepare(`UPDATE items SET ${p}_id = NULL, ${p}_state = NULL, ${p}_cal = NULL${extra} WHERE chat_id = ? AND (${p}_cal = ? OR (${p}_id IS NULL AND cal = ?))`)
+        .bind(chatId, kind, kind),
+    ];
   }
 
   /** Все записи, связанные с Google, начиная с момента since (и любые повторяющиеся). */
-  async linkedItems(chatId: number, since: number, p: Ext = "g"): Promise<Item[]> {
+  async linkedItems(chatId: number, since: number, p: Ext, kind: CalKind): Promise<Item[]> {
     const { results } = await this.db
-      .prepare(`SELECT ${ITEM_COLS} FROM items WHERE chat_id = ? AND ${p}_id IS NOT NULL AND (start_at >= ? OR recurrence IS NOT NULL) LIMIT 1000`)
-      .bind(chatId, toSec(since))
+      .prepare(`SELECT ${ITEM_COLS} FROM items WHERE chat_id = ? AND ${p}_id IS NOT NULL AND ${p}_cal = ? AND (start_at >= ? OR recurrence IS NOT NULL) LIMIT 1000`)
+      .bind(chatId, kind, toSec(since))
       .all<Row>();
     return results.map(itemFromRow);
   }
 
-  async googleAccount(chatId: number): Promise<GoogleAccount | null> {
-    const r = await this.db.prepare("SELECT * FROM google_accounts WHERE chat_id = ?").bind(chatId).first<Row>();
+  async googleAccount(chatId: number, kind: CalKind): Promise<GoogleAccount | null> {
+    const r = await this.db.prepare("SELECT * FROM google_accounts WHERE chat_id = ? AND kind = ?").bind(chatId, kind).first<Row>();
     return r ? accountFromRow(r) : null;
+  }
+
+  async googleAccounts(chatId: number): Promise<GoogleAccount[]> {
+    const { results } = await this.db.prepare("SELECT * FROM google_accounts WHERE chat_id = ? ORDER BY kind").bind(chatId).all<Row>();
+    return results.map(accountFromRow);
   }
 
   /** Аккаунты, которые давно не синхронизировались. */
@@ -365,38 +396,36 @@ export class Store {
   async saveAccount(a: GoogleAccount, now: number): Promise<void> {
     await this.db
       .prepare(
-        `INSERT INTO google_accounts (chat_id, email, refresh_token, access_token, access_exp, cal_tz, last_sync, connected_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (chat_id) DO UPDATE SET email = excluded.email, refresh_token = excluded.refresh_token,
+        `INSERT INTO google_accounts (chat_id, kind, email, refresh_token, access_token, access_exp, cal_tz, last_sync, connected_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (chat_id, kind) DO UPDATE SET email = excluded.email, refresh_token = excluded.refresh_token,
            access_token = excluded.access_token, access_exp = excluded.access_exp, last_sync = excluded.last_sync`,
       )
-      .bind(a.chatId, a.email, a.refreshToken, a.accessToken, toSec(a.accessExp), a.calTz, toSec(a.lastSync), toSec(now))
+      .bind(a.chatId, a.kind, a.email, a.refreshToken, a.accessToken, toSec(a.accessExp), a.calTz, toSec(a.lastSync), toSec(now))
       .run();
   }
 
-  async saveAccessToken(chatId: number, token: string, exp: number): Promise<void> {
-    await this.db.prepare("UPDATE google_accounts SET access_token = ?, access_exp = ? WHERE chat_id = ?").bind(token, toSec(exp), chatId).run();
+  async saveAccessToken(a: GoogleAccount): Promise<void> {
+    await this.db
+      .prepare("UPDATE google_accounts SET access_token = ?, access_exp = ? WHERE chat_id = ? AND kind = ?")
+      .bind(a.accessToken, toSec(a.accessExp), a.chatId, a.kind)
+      .run();
   }
 
-  async touchSync(chatId: number, now: number, calTz: string): Promise<void> {
-    await this.db.prepare("UPDATE google_accounts SET last_sync = ?, cal_tz = ? WHERE chat_id = ?").bind(toSec(now), calTz, chatId).run();
+  async touchSync(a: GoogleAccount, now: number, calTz: string): Promise<void> {
+    await this.db.prepare("UPDATE google_accounts SET last_sync = ?, cal_tz = ? WHERE chat_id = ? AND kind = ?").bind(toSec(now), calTz, a.chatId, a.kind).run();
   }
 
-  /** Отключение: удалить аккаунт, события из Google и пометки синхронизации. */
-  async removeAccount(chatId: number): Promise<void> {
-    await this.db.batch([
-      this.db.prepare("DELETE FROM google_accounts WHERE chat_id = ?").bind(chatId),
-      this.db.prepare("DELETE FROM reminders WHERE sent = 0 AND item_id IN (SELECT id FROM items WHERE chat_id = ? AND source = 'google')").bind(chatId),
-      this.db.prepare("UPDATE items SET status = 'deleted' WHERE chat_id = ? AND source = 'google' AND status = 'active'").bind(chatId),
-      this.db.prepare("UPDATE items SET g_id = NULL, g_state = NULL WHERE chat_id = ? AND (g_id IS NOT NULL OR g_state IS NOT NULL)").bind(chatId),
-    ]);
+  /** Отключение: удалить аккаунт, события из него и пометки синхронизации. */
+  async removeAccount(chatId: number, kind: CalKind): Promise<void> {
+    await this.db.batch(this.unlinkStmts("google", "g", chatId, kind));
   }
 
   /** Наступившие напоминания вместе с записью и часовым поясом владельца. */
   async due(now: number, limit: number): Promise<DueReminder[]> {
     const { results } = await this.db
       .prepare(
-        `SELECT i.id, i.chat_id, i.type, i.title, i.start_at, i.all_day, i.duration_min, i.travel_min, i.recurrence, i.status, i.source, i.g_id, i.g_state, i.y_id, i.y_href, i.y_state,
+        `SELECT i.id, i.chat_id, i.type, i.title, i.start_at, i.all_day, i.duration_min, i.travel_min, i.recurrence, i.status, i.source, i.g_id, i.g_state, i.y_id, i.y_href, i.y_state, i.cal, i.g_cal, i.y_cal,
                 r.id AS r_id, r.item_id AS r_item_id, r.chat_id AS r_chat_id, r.occ_at AS r_occ_at, r.fire_at AS r_fire_at,
                 r.kind AS r_kind, r.attempt AS r_attempt, u.tz_offset_min AS tz
          FROM reminders r
@@ -438,6 +467,7 @@ function userFromRow(r: Row): UserRow {
 function yandexFromRow(r: Row): YandexAccount {
   return {
     chatId: Number(r.chat_id),
+    kind: isCalKind(r.kind) ? r.kind : "personal",
     login: String(r.login),
     password: String(r.password),
     calUrl: String(r.cal_url),
@@ -449,6 +479,7 @@ function yandexFromRow(r: Row): YandexAccount {
 function accountFromRow(r: Row): GoogleAccount {
   return {
     chatId: Number(r.chat_id),
+    kind: isCalKind(r.kind) ? r.kind : "personal",
     email: (r.email as string | null) ?? "",
     refreshToken: String(r.refresh_token),
     accessToken: (r.access_token as string | null) ?? null,

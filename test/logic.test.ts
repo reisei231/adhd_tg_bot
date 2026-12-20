@@ -199,3 +199,14 @@ test("ник для /add", async () => {
   assert.equal(parseUsername("@влад"), null);
   assert.equal(parseUsername(""), null);
 });
+
+test("личное и рабочее", () => {
+  const work = buildItem({ op: "create", type: "event", title: "Созвон с командой", start: "2026-12-21T11:00", cal: "work" }, 9, "", TZ, NOW);
+  assert.equal(work?.item.cal, "work");
+  assert.equal(buildItem({ op: "create", title: "Купить хлеб", cal: "что-то" }, 9, "", TZ, NOW)?.item.cal, "personal");
+  assert.equal(applyUpdate(item({ cal: "personal" }), { op: "update", id: 1, cal: "work" }, TZ, NOW).cal, "work");
+  assert.equal(applyUpdate(item({ cal: "personal", source: "google" }), { op: "update", id: 1, cal: "work" }, TZ, NOW).cal, "personal");
+  assert.equal(itemCard(item({ type: "event", title: "Созвон", cal: "work" }), TZ, NOW).split("\n")[0], "📅 <b>Созвон</b> · 💼 <i>работа</i>");
+  assert.ok(agendaLines([item({ type: "event", title: "Созвон", start: at("2026-12-21 11:00"), cal: "work" })], TZ, false).endsWith("Созвон 💼"));
+  assert.ok(buildPrompt(NOW, TZ, [item({ id: 3, title: "Созвон", cal: "work" })]).includes("3 | task | Созвон | без даты | - | work"));
+});

@@ -15,6 +15,7 @@ export interface Action {
   duration_min?: number | null;
   travel_min?: number | null;
   recurrence?: string | null;
+  cal?: string | null;
   from?: string;
   to?: string;
   kind?: string;
@@ -22,11 +23,12 @@ export interface Action {
 }
 
 const PROMPT_RULES = `Определи, что хочет пользователь, и верни ТОЛЬКО JSON вида {"actions":[...]}. Возможные действия:
-- {"op":"create","type":"event|task|idea|shopping","title":"...","start":"YYYY-MM-DDTHH:MM" или null,"all_day":false,"duration_min":null,"travel_min":null,"recurrence":null}
+- {"op":"create","type":"event|task|idea|shopping","title":"...","start":"YYYY-MM-DDTHH:MM" или null,"all_day":false,"duration_min":null,"travel_min":null,"recurrence":null,"cal":"personal"}
   event — встреча, запись, событие в конкретное время; task — дело; idea — идея или мысль; shopping — покупка (каждый товар отдельным действием).
   recurrence: null, "daily", "weekdays" (по будням), "weekly" или "nth:Д:Н" — по N-м дням недели месяца,
   где Д — день недели (0 вс, 1 пн, 2 вт, 3 ср, 4 чт, 5 пт, 6 сб), Н — номера недель месяца 1–5 через запятую.
   Пример: «каждую 1, 2 и 3 среду месяца» → "nth:3:1,2,3", «каждую первую пятницу» → "nth:5:1". start — ближайший подходящий день.
+  cal: "work" — работа (рабочие встречи и созвоны, задачи и дедлайны по работе, коллеги, клиенты, офис); иначе "personal" (дом, здоровье, семья, друзья, учёба, покупки, хобби). Не уверен — "personal".
 - {"op":"update","id":N, ...только изменённые поля из create} (чтобы убрать повтор — "recurrence":"none")
 - {"op":"delete","id":N}
 - {"op":"done","id":N}
@@ -48,6 +50,7 @@ const PROMPT_RULES = `Определи, что хочет пользовател
 - Дату по дню недели бери СТРОГО из календаря ниже.
 - Название — коротко и с заглавной буквы, без даты и времени. Названия организаций, имена и аббревиатуры пиши точно как у пользователя, не заменяй их.
 - Пиши только по-русски.
+- Пользователь может прямо сказать «рабочее», «по работе», «в рабочий календарь» или «личное» — тогда ставь cal по его словам; «перенеси в рабочий/личный» — это update с полем cal.
 - В одном сообщении может быть несколько дел — тогда несколько действий.
 - Для update, delete и done бери id из списка записей. Если непонятно, о какой записи речь, — reply с уточняющим вопросом.
 - Текст может быть расшифровкой голосового сообщения с ошибками — догадывайся по смыслу.`;
@@ -69,14 +72,14 @@ export function buildPrompt(now: number, tz: number, items: Item[]): string {
     const label = i === 0 ? " (сегодня)" : i === 1 ? " (завтра)" : "";
     lines.push(`${fmtISODate(d, tz)} — ${WEEKDAYS_SHORT[localParts(d, tz).weekday]}${label}`);
   }
-  lines.push("", "Записи пользователя (id | тип | название | начало | повтор):");
+  lines.push("", "Записи пользователя (id | тип | название | начало | повтор | календарь):");
   if (items.length === 0) lines.push("(пока нет)");
   for (const it of items) {
     let start = "без даты";
     if (it.start !== null) {
       start = it.allDay ? `${fmtISODate(it.start, tz)} весь день` : `${fmtISODate(it.start, tz)} ${fmtTime(it.start, tz)}`;
     }
-    lines.push(`${it.id} | ${it.type} | ${it.title} | ${start} | ${it.recurrence || "-"}`);
+    lines.push(`${it.id} | ${it.type} | ${it.title} | ${start} | ${it.recurrence || "-"} | ${it.cal ?? "personal"}`);
   }
   return lines.join("\n");
 }

@@ -121,3 +121,16 @@ test("разное: scope, email, часовой пояс календаря", (
   assert.equal(zoneOffset("UTC", NOW), 0);
   assert.equal(zoneOffset("Нет/Такого", NOW), null);
 });
+
+test("личный и рабочий: state несёт вид календаря, куда класть запись", async () => {
+  const { targetKind } = await import("../src/google.ts");
+  const v = await Vault.create("test-secret-0123456789");
+  const st = await v.signState(42, NOW + 60_000, "work");
+  assert.deepEqual(await v.readState(st, NOW), { chatId: 42, extra: "work" });
+  assert.equal(await v.readState(st.replace(".work.", ".personal."), NOW), null, "вид подделать нельзя");
+  assert.deepEqual(await v.readState(await v.signState(42, NOW + 60_000), NOW), { chatId: 42, extra: "" });
+  assert.equal(targetKind(item({ cal: "work" }), null), "work");
+  assert.equal(targetKind(item({ cal: "work" }), "personal"), "work", "запись бота переезжает");
+  assert.equal(targetKind(item({ cal: "work", source: "google" }), "personal"), "personal", "импортированная остаётся на месте");
+  assert.equal(targetKind(item({}), null), "personal");
+});

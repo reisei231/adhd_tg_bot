@@ -4,7 +4,7 @@ import { truncate } from "./format.ts";
 import { parseLocal, type Action } from "./parse.ts";
 import { alignToRule, fixPast, isValidRecurrence } from "./remind.ts";
 import { startOfDay } from "./time.ts";
-import type { Item } from "./types.ts";
+import { isCalKind, type Item } from "./types.ts";
 
 export const VALID_TYPES = new Set(["event", "task", "idea", "shopping"]);
 
@@ -45,6 +45,7 @@ export function buildItem(a: Action, chatId: number, fallbackTitle: string, tz: 
     travelMin: cleanMinutes(a.travel_min),
     recurrence: isValidRecurrence(a.recurrence) ? a.recurrence : "",
     status: "active",
+    cal: isCalKind(a.cal) ? a.cal : "personal",
   };
   let shifted = false;
   if (type !== "idea" && type !== "shopping") shifted = applyStart(it, a, tz, now);
@@ -62,6 +63,8 @@ export function applyUpdate(it: Item, a: Action, tz: number, now: number): Item 
   if (a.duration_min != null) next.durationMin = cleanMinutes(a.duration_min);
   // Чтобы убрать повтор, модель присылает "recurrence": "none" (null — «не менять»).
   if (a.recurrence != null) next.recurrence = isValidRecurrence(a.recurrence) ? a.recurrence : "";
+  // Импортированные из календаря записи остаются в своём календаре.
+  if (isCalKind(a.cal) && (it.source ?? "bot") === "bot") next.cal = a.cal;
   applyStart(next, a, tz, now);
   if (next.start === null) next.recurrence = "";
   else next.start = alignToRule(next.start, next.recurrence, tz);

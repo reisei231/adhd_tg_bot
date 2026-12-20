@@ -82,11 +82,12 @@ export function privacyPage(): Response {
   );
 }
 
-export function yandexForm(state: string, error = "", login = ""): Response {
+export function yandexForm(state: string, kind: "personal" | "work", error = "", login = ""): Response {
+  const what = kind === "work" ? "рабочий" : "личный";
   return page(
-    "Подключить Яндекс Календарь",
+    `Подключить ${what} Яндекс Календарь`,
     `<h1>Яндекс Календарь</h1>
-<p class="lead">Подключение к СДВГ-боту</p>
+<p class="lead">Подключение к СДВГ-боту — <b>${what}</b> календарь</p>
 ${error ? `<p class="err">${escHtml(error)}</p>` : ""}
 <ol>
 <li>Открой <a href="https://id.yandex.ru/security/app-passwords" target="_blank" rel="noopener">Яндекс ID → Пароли приложений</a>.</li>
@@ -106,6 +107,7 @@ ${error ? `<p class="err">${escHtml(error)}</p>` : ""}
   );
 }
 
-export function yandexDone(): Response {
-  return page("Готово!", `<h1>Готово!</h1><p class="lead">Яндекс Календарь подключён. Можно вернуться в Telegram.</p>`, false);
+export function yandexDone(kind: "personal" | "work"): Response {
+  const what = kind === "work" ? "Рабочий" : "Личный";
+  return page("Готово!", `<h1>Готово!</h1><p class="lead">${what} Яндекс Календарь подключён. Можно вернуться в Telegram.</p>`, false);
 }

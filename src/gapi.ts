@@ -205,24 +205,29 @@ export class Vault {
   }
 
   /** state для OAuth: chat id + срок годности, подписанные HMAC. */
-  async signState(chatId: number, exp: number): Promise<string> {
-    const body = `${chatId}.${Math.floor(exp / 1000)}`;
+  async signState(chatId: number, exp: number, extra = ""): Promise<string> {
+    const body = `${chatId}.${Math.floor(exp / 1000)}${extra ? `.${extra}` : ""}`;
     const sig = new Uint8Array(await crypto.subtle.sign("HMAC", this.hmac, enc.encode(body)));
     return `${body}.${b64url(sig)}`;
   }
 
-  /** chat id из state или null, если подпись неверна или срок вышел. */
-  async verifyState(state: string, now: number): Promise<number | null> {
-    const m = /^(-?\d+)\.(\d+)\.([A-Za-z0-9_-]+)$/.exec(state);
+  /** chat id и доп. данные (например, вид календаря) из state; null — подпись неверна или срок вышел. */
+  async readState(state: string, now: number): Promise<{ chatId: number; extra: string } | null> {
+    const m = /^(-?\d+)\.(\d+)(?:\.([a-z]+))?\.([A-Za-z0-9_-]+)$/.exec(state);
     if (!m) return null;
     let sig: Uint8Array;
     try {
-      sig = unb64(m[3].replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (m[3].length % 4)) % 4));
+      sig = unb64(m[4].replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (m[4].length % 4)) % 4));
     } catch {
       return null;
     }
-    const ok = await crypto.subtle.verify("HMAC", this.hmac, sig, enc.encode(`${m[1]}.${m[2]}`));
+    const body = `${m[1]}.${m[2]}${m[3] ? `.${m[3]}` : ""}`;
+    const ok = await crypto.subtle.verify("HMAC", this.hmac, sig, enc.encode(body));
     if (!ok || Number(m[2]) * 1000 < now) return null;
-    return Number(m[1]);
+    return { chatId: Number(m[1]), extra: m[3] ?? "" };
+  }
+
+  async verifyState(state: string, now: number): Promise<number | null> {
+    return (await this.readState(state, now))?.chatId ?? null;
   }
 }

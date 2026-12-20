@@ -4,7 +4,7 @@ import type { GEvent } from "./gapi.ts";
 import { cleanMinutes, cleanTitle } from "./items.ts";
 import { parseNth } from "./remind.ts";
 import { DAY, MINUTE, fmtISODate, parseTZ, startOfDay } from "./time.ts";
-import type { Item } from "./types.ts";
+import type { CalKind, Item } from "./types.ts";
 
 /** Длительность события в Google, если пользователь её не назвал. */
 export const DEFAULT_DURATION_MIN = 30;
@@ -159,7 +159,7 @@ export function reconcile(local: Item[], events: GEvent[], tz: number, winStart:
 }
 
 /** Новая запись из события Google. */
-export function itemFromRemote(chatId: number, extId: string, r: Remote, source: "google" | "yandex" = "google"): Item {
+export function itemFromRemote(chatId: number, extId: string, r: Remote, source: "google" | "yandex" = "google", kind: CalKind = "personal"): Item {
   return {
     id: 0,
     chatId,
@@ -172,7 +172,8 @@ export function itemFromRemote(chatId: number, extId: string, r: Remote, source:
     recurrence: "",
     status: "active",
     source,
-    ...(source === "google" ? { gId: extId, gState: null } : { yId: extId, yState: null }),
+    cal: kind,
+    ...(source === "google" ? { gId: extId, gState: null, gCal: kind } : { yId: extId, yState: null, yCal: kind }),
   };
 }
 

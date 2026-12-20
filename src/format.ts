@@ -55,7 +55,7 @@ export function fmtWhen(ms: number, tz: number, now: number): string {
 /** Карточка записи после создания или изменения. */
 export function itemCard(it: Item, tz: number, now: number): string {
   const icon = TYPE_ICON[it.type] ?? "📌";
-  const title = `${icon} <b>${esc(it.title)}</b>`;
+  const title = `${icon} <b>${esc(it.title)}</b>${it.cal === "work" ? " · 💼 <i>работа</i>" : ""}`;
   if (it.type === "idea") return `${title} · <i>в идеи</i>`;
   if (it.type === "shopping") return `${title} · <i>в покупки</i>`;
   if (it.start === null) return `${title}\n📥 <i>без даты — скажи когда, и я напомню</i>`;
@@ -95,6 +95,7 @@ export function agendaLines(items: Item[], tz: number, withDays: boolean): strin
     let line = `<code>${at}</code>  ${TYPE_ICON[it.type] ?? "📌"} ${esc(it.title)}`;
     if (it.travelMin && !it.allDay) line += ` · <i>выйти в ${fmtTime(it.start - it.travelMin * MINUTE, tz)}</i>`;
     if (it.recurrence) line += " 🔁";
+    if (it.cal === "work") line += " 💼";
     out.push(line);
   }
   return out.join("\n");

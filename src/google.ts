@@ -5,7 +5,7 @@ import { fromGoogleEvent, differs, applyRemote, itemFromRemote, pullWindow, reco
 import { planReminders } from "./remind.ts";
 import type { Store } from "./store.ts";
 import { MINUTE } from "./time.ts";
-import type { GoogleAccount, Item, NewReminder } from "./types.ts";
+import { isCalKind, type CalKind, type GoogleAccount, type Item, type NewReminder } from "./types.ts";
 
 /** Сколько отсутствующих в выдаче событий проверять по одному за раз (бережём лимит запросов). */
 const MAX_CHECKS = 3;
@@ -18,17 +18,25 @@ export interface PullResult {
 }
 
 export type ConnectResult =
-  | { ok: true; chatId: number; email: string; pulled: PullResult; pushed: number }
+  | { ok: true; chatId: number; kind: CalKind; email: string; pulled: PullResult; pushed: number }
   | { ok: false; chatId: number | null; reason: "state" | "denied" | "scope" | "token" };
 
 /** Доступ к Google пропал (пользователь отозвал его) — аккаунт удалён. */
 export class GoogleRevoked extends Error {
   chatId: number;
+  kind: CalKind;
 
-  constructor(chatId: number) {
-    super(`google access revoked for ${chatId}`);
+  constructor(chatId: number, kind: CalKind) {
+    super(`google access revoked for ${chatId} (${kind})`);
     this.chatId = chatId;
+    this.kind = kind;
   }
+}
+
+/** Вид календаря, в котором должна лежать запись: импортированные остаются там, откуда пришли. */
+export function targetKind(it: Item, linked: CalKind | null | undefined): CalKind {
+  if (it.source !== "bot" && linked) return linked;
+  return it.cal ?? "personal";
 }
 
 export class GoogleSync {
@@ -46,14 +54,16 @@ export class GoogleSync {
 
   // ---------- подключение ----------
 
-  async authUrl(chatId: number, redirect: string): Promise<string> {
-    const state = await this.vault.signState(chatId, this.now() + 30 * MINUTE);
+  async authUrl(chatId: number, kind: CalKind, redirect: string): Promise<string> {
+    const state = await this.vault.signState(chatId, this.now() + 30 * MINUTE, kind);
     return this.api.authUrl(redirect, state);
   }
 
   /** Обработка возврата с экрана согласия Google. */
   async connect(params: URLSearchParams, redirect: string, allowed: (chatId: number) => Promise<boolean>): Promise<ConnectResult> {
-    const chatId = await this.vault.verifyState(params.get("state") ?? "", this.now());
+    const st = await this.vault.readState(params.get("state") ?? "", this.now());
+    const chatId = st?.chatId ?? null;
+    const kind: CalKind = isCalKind(st?.extra) ? st.extra : "personal";
     if (chatId === null || !(await allowed(chatId)) || !(await this.store.user(chatId))) return { ok: false, chatId: null, reason: "state" };
     const code = params.get("code");
     if (!code) return { ok: false, chatId, reason: "denied" };
@@ -74,6 +84,7 @@ export class GoogleSync {
     const now = this.now();
     const acc: GoogleAccount = {
       chatId,
+      kind,
       email: emailFromIdToken(tok.id_token),
       refreshToken: await this.vault.encrypt(tok.refresh_token),
       accessToken: await this.vault.encrypt(tok.access_token),
@@ -84,18 +95,20 @@ export class GoogleSync {
     await this.store.saveAccount(acc, now);
 
     const pulled = await this.pull(acc);
-    await this.store.markFuturePush(chatId, now);
+    await this.store.markFuturePush(chatId, now, "g", kind);
     const pushed = await this.pushPending(chatId, 15);
-    return { ok: true, chatId, email: acc.email, pulled, pushed };
+    return { ok: true, chatId, kind, email: acc.email, pulled, pushed };
   }
 
-  async disconnect(chatId: number): Promise<void> {
-    const acc = await this.store.googleAccount(chatId);
+  async disconnect(chatId: number, kind: CalKind): Promise<void> {
+    const acc = await this.store.googleAccount(chatId, kind);
     if (acc) {
       const refresh = await this.vault.decrypt(acc.refreshToken).catch(() => "");
-      if (refresh) await this.api.revoke(refresh);
+      // Тот же Google-аккаунт может быть подключён и вторым видом — тогда токен не отзываем.
+      const other = await this.store.googleAccount(chatId, kind === "work" ? "personal" : "work");
+      if (refresh && other?.email !== acc.email) await this.api.revoke(refresh);
     }
-    await this.store.removeAccount(chatId);
+    await this.store.removeAccount(chatId, kind);
   }
 
   /** Действующий access token; при необходимости обновляет его. */
@@ -107,14 +120,14 @@ export class GoogleSync {
       tok = await this.api.refresh(await this.vault.decrypt(acc.refreshToken));
     } catch (e) {
       if (e instanceof GoogleError && e.code === "invalid_grant") {
-        await this.store.removeAccount(acc.chatId);
-        throw new GoogleRevoked(acc.chatId);
+        await this.store.removeAccount(acc.chatId, acc.kind);
+        throw new GoogleRevoked(acc.chatId, acc.kind);
       }
       throw e;
     }
     acc.accessToken = await this.vault.encrypt(tok.access_token);
     acc.accessExp = now + tok.expires_in * 1000;
-    await this.store.saveAccessToken(acc.chatId, acc.accessToken, acc.accessExp);
+    await this.store.saveAccessToken(acc);
     return tok.access_token;
   }
 
@@ -122,28 +135,41 @@ export class GoogleSync {
 
   /** Отправляет в Google изменения, помеченные g_state = push. Возвращает, сколько отправлено. */
   async pushPending(chatId: number | null, limit: number): Promise<number> {
-    const items = await this.store.pendingPush(chatId, limit);
-    const accounts = new Map<number, GoogleAccount | null>();
+    const items = await this.store.pendingPush(chatId, limit, "g");
+    const cache = new Map<string, GoogleAccount | null>();
+    const account = async (chat: number, kind: CalKind) => {
+      const key = `${chat}:${kind}`;
+      if (!cache.has(key)) cache.set(key, await this.store.googleAccount(chat, kind));
+      return cache.get(key) ?? null;
+    };
     let done = 0;
     for (const it of items) {
-      if (!accounts.has(it.chatId)) accounts.set(it.chatId, await this.store.googleAccount(it.chatId));
-      const acc = accounts.get(it.chatId);
-      if (!acc) {
-        await this.store.setGoogleLink(it.id, it.gId ?? null, null);
-        continue;
-      }
+      const linked = it.gId ? (it.gCal ?? "personal") : null;
+      const kind = targetKind(it, linked);
       try {
+        // Запись перенесли между личным и рабочим: убираем событие из старого календаря.
+        if (linked && linked !== kind) {
+          const old = await account(it.chatId, linked);
+          if (old) await this.api.deleteEvent(await this.access(old), it.gId!);
+          it.gId = null;
+          await this.store.setGoogleLink(it.id, null, "push", null);
+        }
+        const acc = await account(it.chatId, kind);
+        if (!acc) {
+          await this.store.setGoogleLink(it.id, it.gId ?? null, null, linked);
+          continue;
+        }
         await this.pushItem(it, acc, await this.access(acc));
         done++;
       } catch (e) {
         if (e instanceof GoogleRevoked) {
-          accounts.set(it.chatId, null);
+          cache.set(`${e.chatId}:${e.kind}`, null);
           continue;
         }
         console.error(`google push item ${it.id}:`, e);
         // Ошибка в самом запросе (4xx) не исправится повтором — снимаем пометку. Сеть и 5xx — повторим позже.
         if (e instanceof GoogleError && e.status >= 400 && e.status < 500 && e.status !== 401 && e.status !== 429) {
-          await this.store.setGoogleLink(it.id, it.gId ?? null, null);
+          await this.store.setGoogleLink(it.id, it.gId ?? null, null, it.gCal ?? null);
         }
       }
     }
@@ -157,18 +183,18 @@ export class GoogleSync {
       if (it.gId && it.status !== "done") await this.api.deleteEvent(token, it.gId);
       // У удалённых и сделанных id события оставляем, чтобы при загрузке из Google не создать их заново.
       const keepId = it.status === "active" ? null : (it.gId ?? null);
-      await this.store.setGoogleLink(it.id, keepId, null);
+      await this.store.setGoogleLink(it.id, keepId, null, acc.kind);
       return;
     }
     const body = toGoogleEvent(it, it.tz, acc.calTz, it.source !== "google");
     if (it.gId) {
       try {
         await this.api.patchEvent(token, it.gId, body);
-        await this.store.setGoogleLink(it.id, it.gId, null);
+        await this.store.setGoogleLink(it.id, it.gId, null, acc.kind);
         return;
       } catch (e) {
         if (!isGone(e) || it.source === "google") {
-          if (isGone(e)) await this.store.setGoogleLink(it.id, it.gId, null);
+          if (isGone(e)) await this.store.setGoogleLink(it.id, it.gId, null, acc.kind);
           throw e;
         }
         // Событие удалили в Google, а в боте запись изменили — создадим заново.
@@ -180,7 +206,7 @@ export class GoogleSync {
       reminders: { useDefault: false, overrides: [] },
       extendedProperties: { private: { adhdItem: String(it.id) } },
     });
-    await this.store.setGoogleLink(it.id, created.id, null);
+    await this.store.setGoogleLink(it.id, created.id, null, acc.kind);
   }
 
   // ---------- Google → бот ----------
@@ -196,10 +222,10 @@ export class GoogleSync {
     const calTz = res.timeZone ?? acc.calTz;
     if (res.nextPageToken) console.warn(`google pull ${acc.chatId}: больше 250 событий, часть пропущена`);
 
-    const local = await this.store.linkedItems(acc.chatId, winStart - 86_400_000);
+    const local = await this.store.linkedItems(acc.chatId, winStart - 86_400_000, "g", acc.kind);
     const plan = reconcile(local, res.items ?? [], tz, winStart, winEnd);
 
-    for (const l of plan.link) await this.store.linkIfMissing(acc.chatId, l.itemId, l.gId);
+    for (const l of plan.link) await this.store.linkIfMissing(acc.chatId, l.itemId, l.gId, "g", acc.kind);
 
     const remove: Item[] = [...plan.remove];
     const update: Item[] = [...plan.update];
@@ -221,7 +247,7 @@ export class GoogleSync {
     }
 
     const created = await this.store.createItems(
-      plan.create.map((c) => itemFromRemote(acc.chatId, c.gId, c.remote)),
+      plan.create.map((c) => itemFromRemote(acc.chatId, c.gId, c.remote, "google", acc.kind)),
       now,
     );
     const removed = remove.map((it) => ({ ...it, status: "deleted" }));
@@ -230,7 +256,7 @@ export class GoogleSync {
     const reminders: NewReminder[] = [];
     for (const it of [...created, ...update]) reminders.push(...planReminders(it, tz, now));
     await this.store.addReminders(reminders);
-    await this.store.touchSync(acc.chatId, now, calTz);
+    await this.store.touchSync(acc, now, calTz);
     acc.calTz = calTz;
     return { created: created.length, updated: update.length, removed: removed.length, calTz };
   }
