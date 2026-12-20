@@ -5,6 +5,7 @@ import type { Keyboard } from "./types.ts";
 export interface TgUser {
   id: number;
   first_name?: string;
+  username?: string;
 }
 
 export interface TgVoice {
@@ -109,9 +110,9 @@ export class Telegram {
     });
   }
 
-  async setCommands(): Promise<void> {
-    await this.call("setMyCommands", {
-      commands: [
+  /** Команды в меню. Админам дополнительно — управление доступом. */
+  async setCommands(adminChats: number[] = []): Promise<void> {
+    const commands = [
         { command: "today", description: "Что у меня сегодня" },
         { command: "tomorrow", description: "Что у меня завтра" },
         { command: "week", description: "Неделя вперёд" },
@@ -119,8 +120,18 @@ export class Telegram {
         { command: "ideas", description: "Идеи" },
         { command: "shop", description: "Список покупок" },
         { command: "tz", description: "Часовой пояс, например /tz +3" },
+        { command: "google", description: "Google Календарь" },
         { command: "help", description: "Как пользоваться" },
-      ],
-    });
+    ];
+    await this.call("setMyCommands", { commands });
+    const admin = [
+      ...commands,
+      { command: "add", description: "Пустить человека: /add @ник" },
+      { command: "remove", description: "Убрать доступ: /remove @ник" },
+      { command: "users", description: "Кто пользуется ботом" },
+    ];
+    for (const chatId of adminChats) {
+      await this.call("setMyCommands", { commands: admin, scope: { type: "chat", chat_id: chatId } }).catch((e) => console.error("admin commands:", e));
+    }
   }
 }

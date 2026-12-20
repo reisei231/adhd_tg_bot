@@ -7,8 +7,11 @@ export interface Item {
   allDay: boolean;
   durationMin: number | null;
   travelMin: number | null;
-  recurrence: string; // "" | daily | weekdays | weekly
+  recurrence: string; // "" | daily | weekdays | weekly | nth:Д:Н
   status: string; // active | done | deleted
+  source?: string; // bot | google — где запись появилась
+  gId?: string | null; // id события в Google Календаре
+  gState?: string | null; // "push" — изменение ещё не отправлено в Google
 }
 
 export interface Reminder {
@@ -33,11 +36,23 @@ export interface UserRow {
   firstName: string;
   tz: number; // минуты от UTC
   digestMin: number;
+  google: boolean; // подключён Google Календарь
+}
+
+export interface GoogleAccount {
+  chatId: number;
+  email: string;
+  refreshToken: string; // зашифрован
+  accessToken: string | null; // зашифрован
+  accessExp: number; // мс UTC
+  calTz: string;
+  lastSync: number; // мс UTC
 }
 
 export interface Button {
   text: string;
-  callback_data: string;
+  callback_data?: string;
+  url?: string;
 }
 
 export interface Keyboard {

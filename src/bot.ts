@@ -7,6 +7,9 @@ import { DAY, HOUR, MINUTE, fmtTime, parseTZ, startOfDay, tzString } from "./tim
 import { Telegram, type TgCallbackQuery, type TgMessage, type TgUpdate, type TgVoice } from "./tg.ts";
 import type { Item, Keyboard, NewReminder, UserRow } from "./types.ts";
 import { LLM, STT } from "./yandex.ts";
+import { GoogleApi, Vault } from "./gapi.ts";
+import { GoogleRevoked, GoogleSync, type ConnectResult } from "./google.ts";
+import { zoneOffset } from "./gsync.ts";
 
 export interface BotEnv {
   DB: D1Database;
@@ -18,9 +21,20 @@ export interface BotEnv {
   LLM_BASE?: string;
   STT_BASE?: string;
   LLM_MODELS?: string;
-  ALLOWED_CHATS?: string; // chat id через запятую; пусто — пускать всех
+  ALLOWED_CHATS?: string; // chat id через запятую; пусто (и нет админов) — пускать всех
+  ADMIN_CHATS?: string; // chat id админов через запятую: им доступны /add, /remove, /users
   DEBUG_LLM?: string; // непусто — писать сырые ответы нейросети в лог (там будут тексты дел)
+  // Google Календарь (необязательно): без этих секретов команда /google просто скажет, что не настроено.
+  GOOGLE_CLIENT_ID?: string;
+  GOOGLE_CLIENT_SECRET?: string;
+  TOKEN_KEY?: string; // секрет для шифрования токенов Google в базе
+  GOOGLE_AUTH_BASE?: string;
+  GOOGLE_TOKEN_BASE?: string;
+  GOOGLE_API_BASE?: string;
+  PUBLIC_URL?: string; // адрес воркера, если он не совпадает с адресом запроса
 }
+
+const GOOGLE_SYNC_EVERY = 5 * MINUTE;
 
 const MAX_INPUT = 1500; // символов в сообщении: бережёт бюджет и промпт
 const MAX_REPLY = 300; // длина свободного ответа модели
@@ -49,7 +63,10 @@ export class Bot {
   stt: STT;
   store: Store;
   allowed: Set<number>;
+  admins: Set<number>;
   now: () => number = Date.now;
+  origin = "";
+  private gsync: Promise<GoogleSync | null> | null = null;
 
   constructor(env: BotEnv) {
     this.env = env;
@@ -59,13 +76,16 @@ export class Bot {
     this.stt = new STT(env.STT_BASE || "https://stt.api.cloud.yandex.net", env.YC_API_KEY, env.YC_FOLDER);
     this.store = new Store(env.DB);
     this.allowed = new Set(splitList(env.ALLOWED_CHATS).map(Number).filter(Number.isFinite));
+    this.admins = new Set(splitList(env.ADMIN_CHATS).map(Number).filter(Number.isFinite));
   }
 
   // ---------- HTTP ----------
 
   async fetch(req: Request): Promise<Response> {
     const url = new URL(req.url);
+    this.origin = (this.env.PUBLIC_URL || url.origin).replace(/\/$/, "");
     if (url.pathname === "/tg") return this.webhook(req);
+    if (url.pathname === "/oauth/google") return this.oauthCallback(url);
     if (url.pathname === "/setup") return this.setup(url);
     return new Response("ok");
   }
@@ -95,7 +115,7 @@ export class Bot {
     const hook = url.searchParams.get("url") || `https://${url.host}/tg`;
     try {
       await this.tg.setWebhook(hook, this.env.TG_SECRET);
-      await this.tg.setCommands();
+      await this.tg.setCommands([...this.admins]);
     } catch (e) {
       return new Response(String(e), { status: 502 });
     }
@@ -104,8 +124,11 @@ export class Bot {
 
   // ---------- апдейты ----------
 
-  private isAllowed(chatId: number): boolean {
-    return this.allowed.size === 0 || this.allowed.has(chatId);
+  /** Без списков доступа бот открыт всем; иначе — админы, ALLOWED_CHATS и те, кого добавили через /add. */
+  private async isAllowed(chatId: number, username = ""): Promise<boolean> {
+    if (this.allowed.size === 0 && this.admins.size === 0) return true;
+    if (this.admins.has(chatId) || this.allowed.has(chatId)) return true;
+    return this.store.isAllowedUser(chatId, username);
   }
 
   async handleUpdate(u: TgUpdate): Promise<void> {
@@ -117,7 +140,7 @@ export class Bot {
   private async handleMessage(m: TgMessage): Promise<void> {
     if (m.chat.type !== "private") return;
     const chatId = m.chat.id;
-    if (!this.isAllowed(chatId)) {
+    if (!(await this.isAllowed(chatId, m.from?.username))) {
       await this.tg.send(chatId, "Это личный бот 🙂");
       return;
     }
@@ -190,6 +213,14 @@ export class Bot {
         out = `🕐 Часовой пояс: <b>${tzString(off)}</b>\nСейчас у тебя <b>${fmtTime(now, off)}</b>.`;
         break;
       }
+      case "/google":
+        return this.googleStatus(user);
+      case "/add":
+      case "/remove":
+      case "/users":
+        if (!this.admins.has(user.chatId)) return this.handleNatural(user, text.slice(1), "");
+        out = await this.adminCommand(user.chatId, cmd, arg);
+        break;
       default:
         return this.handleNatural(user, text.slice(1), "");
     }
@@ -225,6 +256,7 @@ export class Bot {
     const sections: string[] = [];
     const notes: string[] = [];
     const reminders: NewReminder[] = [];
+    const touched: number[] = []; // что отправить в Google
     let offtopic = false;
 
     for (const a of actions) {
@@ -235,6 +267,7 @@ export class Bot {
           const item = await this.store.createItem(built.item, now);
           reminders.push(...planReminders(item, tz, now));
           made.push({ item, shifted: built.shifted });
+          touched.push(item.id);
           break;
         }
         case "update": {
@@ -247,12 +280,13 @@ export class Bot {
           await this.store.updateItem(next);
           await this.store.cancelAll(next.id);
           reminders.push(...planReminders(next, tz, now));
+          touched.push(next.id);
           sections.push(`✏️ <b>Изменил</b>\n\n${itemCard(next, tz, now)}`);
           break;
         }
         case "delete":
         case "done":
-          sections.push(await this.applyStatus(a, chatId));
+          sections.push(await this.applyStatus(a, chatId, touched));
           break;
         case "list": {
           const from = parseDate(a.from, tz) ?? startOfDay(now, tz);
@@ -289,6 +323,19 @@ export class Bot {
     if (out.length === 0) out.push("🤔 Не понял, что сделать.\nПопробуй сказать иначе — например, <i>«завтра в 10 позвонить в банк»</i>.");
 
     await this.tg.send(chatId, quote + out.join("\n\n"), createdKeyboard(made));
+    await this.syncToGoogle(user, touched);
+  }
+
+  /** После правок в боте — отправить их в Google (если подключён). Ошибки не мешают ответу: cron повторит. */
+  private async syncToGoogle(user: UserRow, ids: number[]): Promise<void> {
+    if (!user.google || ids.length === 0) return;
+    try {
+      await this.store.markPush(user.chatId, ids);
+      const g = await this.google();
+      if (g) await g.pushPending(user.chatId, 10);
+    } catch (e) {
+      console.error("google push:", e);
+    }
   }
 
   private async activeItem(chatId: number, id: unknown): Promise<Item | null> {
@@ -298,7 +345,7 @@ export class Bot {
     return it && it.status === "active" ? it : null;
   }
 
-  private async applyStatus(a: Action, chatId: number): Promise<string> {
+  private async applyStatus(a: Action, chatId: number, touched: number[]): Promise<string> {
     const it = await this.activeItem(chatId, a.id);
     if (!it) return "🤔 Не нашёл такую запись.";
     const title = esc(it.title);
@@ -309,6 +356,7 @@ export class Bot {
     }
     await this.store.setStatus(chatId, it.id, a.op === "done" ? "done" : "deleted");
     await this.store.cancelAll(it.id);
+    if (a.op === "delete") touched.push(it.id);
     return a.op === "done" ? `✅ <b>Сделано:</b> <s>${title}</s> 🎉` : `🗑 <b>Удалил:</b> <s>${title}</s>`;
   }
 
@@ -316,7 +364,7 @@ export class Bot {
 
   private async handleCallback(q: TgCallbackQuery): Promise<void> {
     const msg = q.message;
-    if (!msg || !this.isAllowed(msg.chat.id)) return this.tg.answerCallback(q.id);
+    if (!msg || !(await this.isAllowed(msg.chat.id, q.from.username))) return this.tg.answerCallback(q.id);
     const chatId = msg.chat.id;
     const user = await this.store.user(chatId);
     if (!user) return this.tg.answerCallback(q.id);
@@ -327,16 +375,44 @@ export class Bot {
       case "x":
       case "xa": {
         const titles: string[] = [];
+        const ids: number[] = [];
         for (const s of arg.split(",")) {
           const it = await this.store.getItem(chatId, Number(s));
           if (!it) continue;
           await this.store.setStatus(chatId, it.id, "deleted");
           await this.store.cancelAll(it.id);
           titles.push(`<s>${esc(it.title)}</s>`);
+          ids.push(it.id);
         }
         await this.tg.answerCallback(q.id, "Удалено");
         await this.tg.edit(chatId, msg.message_id, `🗑 <b>Отменено</b>\n\n${titles.join("\n")}`);
+        await this.syncToGoogle(user, ids);
         return;
+      }
+
+      case "g": {
+        const g = await this.google();
+        if (!g) return this.tg.answerCallback(q.id);
+        if (arg === "off") {
+          await g.disconnect(chatId);
+          await this.tg.answerCallback(q.id, "Отключено");
+          await this.tg.edit(chatId, msg.message_id, "🔌 <b>Google Календарь отключён</b>\n\nСобытия из Google убрал из бота, доступ отозвал. Подключить снова — /google");
+          return;
+        }
+        if (arg === "sync") {
+          const acc = await this.store.googleAccount(chatId);
+          if (!acc) return this.tg.answerCallback(q.id, "Календарь не подключён");
+          await this.tg.answerCallback(q.id, "Синхронизирую…");
+          try {
+            await g.pushPending(chatId, 20);
+            const r = await g.pull(acc);
+            await this.tg.edit(chatId, msg.message_id, `🔄 <b>Синхронизировал</b>\n\nНовых событий: ${r.created} · изменилось: ${r.updated} · удалено: ${r.removed}`, googleKeyboard());
+          } catch (e) {
+            await this.googleFailed(chatId, e);
+          }
+          return;
+        }
+        return this.tg.answerCallback(q.id);
       }
 
       case "b": {
@@ -417,6 +493,14 @@ export class Bot {
     await this.store.markSent(sent);
     await this.store.addReminders(next);
 
+    const g = await this.google();
+    if (g) {
+      await g.pushPending(null, 6).catch((e) => console.error("google push:", e));
+      for (const acc of await this.store.staleAccounts(now - GOOGLE_SYNC_EVERY + MINUTE / 2, 2)) {
+        await g.pull(acc).catch((e) => this.googleFailed(acc.chatId, e));
+      }
+    }
+
     const utc = new Date(now);
     const users = await this.store.usersForDigest(utc.getUTCHours() * 60 + utc.getUTCMinutes());
     for (const user of users.slice(0, 15)) {
@@ -427,6 +511,123 @@ export class Bot {
       await this.tg.send(user.chatId, text).catch((e) => console.error(`digest ${user.chatId}:`, e));
     }
     if (utc.getUTCMinutes() === 0) await this.store.cleanup(now);
+  }
+
+  // ---------- доступ ----------
+
+  private async adminCommand(chatId: number, cmd: string, arg: string): Promise<string> {
+    if (cmd === "/users") {
+      const list = await this.store.allowedUsers();
+      if (list.length === 0) return "👥 <b>Доступ</b>\n\n<i>Пока никого не добавил.</i> Добавить: <code>/add @ник</code>";
+      const lines = list.map((u) => `• @${esc(u.username)}${u.chatId ? "" : " — <i>ещё не писал боту</i>"}`);
+      return `👥 <b>Доступ</b> · ${list.length}\n\n${lines.join("\n")}\n\nУбрать: <code>/remove @ник</code>`;
+    }
+    const name = parseUsername(arg);
+    if (!name) return `Напиши ник после команды, например <code>${cmd} @username</code>`;
+    if (cmd === "/add") {
+      const added = await this.store.allowUser(name, chatId, this.now());
+      return added
+        ? `✅ <b>@${esc(name)}</b> теперь может пользоваться ботом.\n\n<i>Пусть найдёт бота и нажмёт «Старт» — первым бот написать не может.</i>`
+        : `@${esc(name)} уже есть в списке.`;
+    }
+    const removed = await this.store.disallowUser(name);
+    return removed ? `🚫 <b>@${esc(name)}</b> больше не может пользоваться ботом.` : `@${esc(name)} нет в списке.`;
+  }
+
+  // ---------- Google Календарь ----------
+
+  private async google(): Promise<GoogleSync | null> {
+    const e = this.env;
+    if (!e.GOOGLE_CLIENT_ID || !e.GOOGLE_CLIENT_SECRET || !e.TOKEN_KEY) return null;
+    this.gsync ??= Vault.create(e.TOKEN_KEY).then((vault) => {
+      const api = new GoogleApi({
+        clientId: e.GOOGLE_CLIENT_ID!,
+        clientSecret: e.GOOGLE_CLIENT_SECRET!,
+        authBase: e.GOOGLE_AUTH_BASE || "https://accounts.google.com",
+        tokenBase: e.GOOGLE_TOKEN_BASE || "https://oauth2.googleapis.com",
+        apiBase: e.GOOGLE_API_BASE || "https://www.googleapis.com",
+      });
+      return new GoogleSync(api, vault, this.store, () => this.now());
+    });
+    return this.gsync;
+  }
+
+  private get redirectUri(): string {
+    return `${this.origin}/oauth/google`;
+  }
+
+  private async googleStatus(user: UserRow): Promise<void> {
+    const g = await this.google();
+    if (!g) {
+      await this.tg.send(user.chatId, "📆 Google Календарь пока не настроен на этом боте.");
+      return;
+    }
+    const acc = await this.store.googleAccount(user.chatId);
+    if (!acc) {
+      const url = await g.authUrl(user.chatId, this.redirectUri);
+      await this.tg.send(
+        user.chatId,
+        "📆 <b>Google Календарь</b>\n\n" +
+          "После подключения:\n" +
+          "• дела и встречи из бота появятся в календаре;\n" +
+          "• события из календаря — в боте, с напоминаниями и кнопками;\n" +
+          "• правки и удаления синхронизируются в обе стороны.\n\n" +
+          "<i>Google может предупредить, что приложение не проверено, — это личный бот, так и должно быть. " +
+          "Нажми «Дополнительно» → «Перейти», затем отметь доступ к календарю.</i>\n\n" +
+          "Ссылка действует 30 минут.",
+        { inline_keyboard: [[{ text: "🔗 Подключить Google Календарь", url }]] },
+      );
+      return;
+    }
+    const synced = acc.lastSync ? `последняя синхронизация в ${fmtTime(acc.lastSync, user.tz)}` : "ещё не синхронизировался";
+    await this.tg.send(
+      user.chatId,
+      `📆 <b>Google Календарь подключён</b>\n\n${acc.email ? `Аккаунт: ${esc(acc.email)}\n` : ""}Синхронизация каждые 5 минут, ${synced}.`,
+      googleKeyboard(),
+    );
+  }
+
+  private async oauthCallback(url: URL): Promise<Response> {
+    const g = await this.google();
+    if (!g) return htmlPage("Не настроено", "Google Календарь на этом боте не настроен.");
+    let r: ConnectResult;
+    try {
+      r = await g.connect(url.searchParams, this.redirectUri, (id) => this.isAllowed(id));
+    } catch (e) {
+      console.error("google connect:", e);
+      return htmlPage("Ошибка", "Не получилось связаться с Google. Попробуй ещё раз: команда /google в боте.");
+    }
+    if (!r.ok) {
+      const why = {
+        state: "Ссылка устарела. Получи новую командой /google в боте.",
+        denied: "Доступ не выдан. Если передумаешь — команда /google в боте.",
+        scope: "Нужно отметить галочку доступа к календарю. Попробуй ещё раз: /google в боте.",
+        token: "Google не выдал доступ. Попробуй ещё раз: /google в боте.",
+      }[r.reason];
+      if (r.chatId !== null && r.reason !== "denied") await this.tg.send(r.chatId, `😕 ${why}`).catch(() => {});
+      return htmlPage("Не подключено", why);
+    }
+    const user = await this.store.user(r.chatId);
+    const facts = [
+      r.email ? `Аккаунт: ${esc(r.email)}` : "",
+      `Из Google на 2 недели вперёд: <b>${r.pulled.created}</b> ${plural(r.pulled.created, "событие", "события", "событий")}`,
+      r.pushed ? `В Google отправил: <b>${r.pushed}</b> ${plural(r.pushed, "дело", "дела", "дел")}` : "",
+    ].filter(Boolean);
+    let text = `✅ <b>Google Календарь подключён</b>\n\n${facts.join("\n")}\n\n<i>Дальше всё синхронизируется само каждые 5 минут.</i>`;
+    const off = r.pulled.calTz ? zoneOffset(r.pulled.calTz, this.now()) : null;
+    if (user && off !== null && off !== user.tz) {
+      text += `\n\n🕐 В Google часовой пояс ${tzString(off)}, а в боте ${tzString(user.tz)}. Если нужно, поправь: <code>/tz ${tzString(off).replace("UTC", "")}</code>`;
+    }
+    await this.tg.send(r.chatId, text, googleKeyboard());
+    return htmlPage("Готово!", "Google Календарь подключён. Можно вернуться в Telegram.");
+  }
+
+  private async googleFailed(chatId: number, e: unknown): Promise<void> {
+    if (e instanceof GoogleRevoked) {
+      await this.tg.send(chatId, "🔌 Доступ к Google Календарю пропал — похоже, его отозвали.\nПодключить заново — /google").catch(() => {});
+      return;
+    }
+    console.error(`google ${chatId}:`, e);
   }
 
   private async agenda(user: UserRow, from: number, to: number, title: string): Promise<string> {
@@ -441,6 +642,38 @@ function firstVoice(m: TgMessage): TgVoice | undefined {
   if (m.voice) return m.voice;
   if (m.audio && (m.audio.mime_type ?? "").includes("ogg")) return m.audio;
   return undefined;
+}
+
+/** «@Vladenysh», «vladenysh», «t.me/vladenysh» → «vladenysh». Ник в Telegram: 5–32 символа, латиница, цифры, _. */
+export function parseUsername(s: string): string | null {
+  const m = /^(?:https?:\/\/)?(?:t\.me\/)?@?([A-Za-z][A-Za-z0-9_]{4,31})$/.exec(s.trim());
+  return m ? m[1].toLowerCase() : null;
+}
+
+function googleKeyboard(): Keyboard {
+  return {
+    inline_keyboard: [[
+      { text: "🔄 Синхронизировать", callback_data: "g:sync" },
+      { text: "🔌 Отключить", callback_data: "g:off" },
+    ]],
+  };
+}
+
+function plural(n: number, one: string, few: string, many: string): string {
+  const m10 = n % 10;
+  const m100 = n % 100;
+  if (m10 === 1 && m100 !== 11) return one;
+  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return few;
+  return many;
+}
+
+function htmlPage(title: string, text: string): Response {
+  const e = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const body = `<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${e(title)}</title><style>body{font:18px/1.5 system-ui,sans-serif;max-width:28rem;margin:18vh auto;padding:0 1.5rem;color:#222}
+h1{font-size:1.6rem;margin:0 0 .5rem}@media(prefers-color-scheme:dark){body{background:#111;color:#eee}}</style></head>
+<body><h1>${e(title)}</h1><p>${e(text)}</p></body></html>`;
+  return new Response(body, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
 }
 
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);

@@ -14,7 +14,7 @@ export function cleanMinutes(v: unknown): number | null {
   return Number.isInteger(n) && n > 0 && n <= 24 * 60 ? n : null;
 }
 
-function cleanTitle(v: unknown): string {
+export function cleanTitle(v: unknown): string {
   return typeof v === "string" ? truncate(v.replace(/\s+/g, " "), 120) : "";
 }
 

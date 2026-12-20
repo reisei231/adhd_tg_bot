@@ -14,8 +14,10 @@
   ],
   "vars": {
     "LLM_MODELS": "qwen4-35b-a3b,deepseek-v4.1-flash",
-    // Через запятую — chat id, которым разрешено пользоваться ботом. Пусто — всем.
-    "ALLOWED_CHATS": "403211842"
+    // Админы (chat id через запятую): могут пускать людей командой /add @ник.
+    "ADMIN_CHATS": "403211842",
+    // Ещё chat id, которым всегда можно. Если и здесь, и в ADMIN_CHATS пусто — бот открыт всем.
+    "ALLOWED_CHATS": ""
   },
   "observability": { "enabled": true }
   // Секреты (не в этом файле!): wrangler secret put TG_TOKEN / TG_SECRET / YC_API_KEY / YC_FOLDER

@@ -188,3 +188,14 @@ test("повтор «1-я, 2-я и 3-я среда месяца»", () => {
   // после срабатывания напоминания — следующий повтор
   assert.equal(nextOccurrence(at("2027-01-20 14:00"), rec, TZ, at("2027-01-20 14:00")), at("2027-02-03 14:00"));
 });
+
+test("ник для /add", async () => {
+  const { parseUsername } = await import("../src/bot.ts");
+  assert.equal(parseUsername("@Vladenysh"), "vladenysh");
+  assert.equal(parseUsername("vladenysh"), "vladenysh");
+  assert.equal(parseUsername("https://t.me/vladenysh"), "vladenysh");
+  assert.equal(parseUsername("@abc"), null, "короче 5 символов");
+  assert.equal(parseUsername("403211842"), null, "id, а не ник");
+  assert.equal(parseUsername("@влад"), null);
+  assert.equal(parseUsername(""), null);
+});

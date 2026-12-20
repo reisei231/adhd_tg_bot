@@ -128,7 +128,8 @@ export const HELP_TEXT = `👋 <b>Привет! Я помогаю не забы�
 /inbox — дела без даты
 /ideas — идеи
 /shop — покупки
-/tz — часовой пояс, например <code>/tz +3</code>`;
+/tz — часовой пояс, например <code>/tz +3</code>
+/google — подключить Google Календарь`;
 
 export function reminderMessage(d: DueReminder): { text: string; keyboard?: Keyboard } {
   const it = d.item;
