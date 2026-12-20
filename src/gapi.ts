@@ -2,6 +2,8 @@
 
 export const GOOGLE_SCOPE = "openid email https://www.googleapis.com/auth/calendar.events";
 const CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar.events";
+/** Рабочий календарь бот только читает — и просит у Google только чтение. */
+export const GOOGLE_SCOPE_READONLY = "openid email https://www.googleapis.com/auth/calendar.events.readonly";
 
 export interface GoogleConfig {
   clientId: string;
@@ -58,17 +60,17 @@ export class GoogleApi {
     this.cfg = cfg;
   }
 
-  authUrl(redirect: string, state: string): string {
+  authUrl(redirect: string, state: string, readOnly = false): string {
     const q = new URLSearchParams({
       client_id: this.cfg.clientId,
       redirect_uri: redirect,
       response_type: "code",
-      scope: GOOGLE_SCOPE,
+      scope: readOnly ? GOOGLE_SCOPE_READONLY : GOOGLE_SCOPE,
       access_type: "offline",
       prompt: "consent", // иначе при повторном подключении Google не выдаст refresh_token
-      include_granted_scopes: "true",
       state,
     });
+    if (!readOnly) q.set("include_granted_scopes", "true");
     return `${this.cfg.authBase}/o/oauth2/v2/auth?${q}`;
   }
 
@@ -148,7 +150,10 @@ export class GoogleApi {
   }
 }
 
-export const hasCalendarScope = (scope: string | undefined) => (scope ?? "").split(" ").includes(CALENDAR_SCOPE);
+export const hasCalendarScope = (scope: string | undefined, readOnly = false) => {
+  const s = (scope ?? "").split(" ");
+  return s.includes(CALENDAR_SCOPE) || (readOnly && s.includes(`${CALENDAR_SCOPE}.readonly`));
+};
 
 /** email из id_token. Подпись не проверяем: токен получен напрямую от Google по HTTPS. */
 export function emailFromIdToken(idToken: string | undefined): string {

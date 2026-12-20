@@ -33,6 +33,9 @@ export class GoogleRevoked extends Error {
   }
 }
 
+/** Пишет ли бот в календарь этого вида: рабочий он только читает. */
+export const writable = (kind: CalKind) => kind === "personal";
+
 /** Вид календаря, в котором должна лежать запись: импортированные остаются там, откуда пришли. */
 export function targetKind(it: Item, linked: CalKind | null | undefined): CalKind {
   if (it.source !== "bot" && linked) return linked;
@@ -56,7 +59,7 @@ export class GoogleSync {
 
   async authUrl(chatId: number, kind: CalKind, redirect: string): Promise<string> {
     const state = await this.vault.signState(chatId, this.now() + 30 * MINUTE, kind);
-    return this.api.authUrl(redirect, state);
+    return this.api.authUrl(redirect, state, kind === "work");
   }
 
   /** Обработка возврата с экрана согласия Google. */
@@ -75,7 +78,7 @@ export class GoogleSync {
       console.error("google exchange:", e);
       return { ok: false, chatId, reason: "token" };
     }
-    if (!hasCalendarScope(tok.scope)) {
+    if (!hasCalendarScope(tok.scope, kind === "work")) {
       if (tok.refresh_token) await this.api.revoke(tok.refresh_token);
       return { ok: false, chatId, reason: "scope" };
     }
@@ -95,7 +98,7 @@ export class GoogleSync {
     await this.store.saveAccount(acc, now);
 
     const pulled = await this.pull(acc);
-    await this.store.markFuturePush(chatId, now, "g", kind);
+    if (writable(kind)) await this.store.markFuturePush(chatId, now, "g", kind);
     const pushed = await this.pushPending(chatId, 15);
     return { ok: true, chatId, kind, email: acc.email, pulled, pushed };
   }
@@ -149,12 +152,12 @@ export class GoogleSync {
       try {
         // Запись перенесли между личным и рабочим: убираем событие из старого календаря.
         if (linked && linked !== kind) {
-          const old = await account(it.chatId, linked);
+          const old = writable(linked) ? await account(it.chatId, linked) : null;
           if (old) await this.api.deleteEvent(await this.access(old), it.gId!);
           it.gId = null;
           await this.store.setGoogleLink(it.id, null, "push", null);
         }
-        const acc = await account(it.chatId, kind);
+        const acc = writable(kind) ? await account(it.chatId, kind) : null;
         if (!acc) {
           await this.store.setGoogleLink(it.id, it.gId ?? null, null, linked);
           continue;

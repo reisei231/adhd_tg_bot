@@ -663,7 +663,7 @@ export class Bot {
     const user = await this.store.user(r.chatId);
     const facts = [
       r.email ? `Аккаунт: ${esc(r.email)}` : "",
-      r.kind === "work" ? "Сюда пойдут рабочие дела и встречи 💼" : "Сюда пойдут личные дела и встречи",
+      r.kind === "work" ? WORK_NOTE : "Сюда пойдут личные дела и встречи",
       `Из Google на 2 недели вперёд: <b>${r.pulled.created}</b> ${plural(r.pulled.created, "событие", "события", "событий")}`,
       r.pushed ? `В Google отправил: <b>${r.pushed}</b> ${plural(r.pushed, "дело", "дела", "дел")}` : "",
     ].filter(Boolean);
@@ -759,7 +759,7 @@ export class Bot {
     }
     const facts = [
       r.calName ? `Календарь: ${esc(r.calName)}` : "",
-      kind === "work" ? "Сюда пойдут рабочие дела и встречи 💼" : "Сюда пойдут личные дела и встречи",
+      kind === "work" ? WORK_NOTE : "Сюда пойдут личные дела и встречи",
       `Из Яндекса на 2 недели вперёд: <b>${r.pulled.created}</b> ${plural(r.pulled.created, "событие", "события", "событий")}`,
       r.pushed ? `В Яндекс отправил: <b>${r.pushed}</b> ${plural(r.pushed, "дело", "дела", "дел")}` : "",
     ].filter(Boolean);
@@ -812,7 +812,10 @@ const KIND_GEN: Record<CalKind, string> = { personal: "личному", work: "�
 const KIND_ICON: Record<CalKind, string> = { personal: "👤", work: "💼" };
 const kindOf = (v: unknown): CalKind => (isCalKind(v) ? v : "personal");
 
-const CALENDAR_HINT = "Рабочие дела и встречи бот кладёт в рабочий календарь, остальные — в личный. Синхронизация каждые 5 минут.";
+const CALENDAR_HINT =
+  "Личный календарь синхронизируется в обе стороны. Рабочий бот только читает: события оттуда приходят с напоминаниями, " +
+  "но бот туда ничего не пишет и не меняет. Рабочие дела из бота остаются в боте с пометкой 💼. Синхронизация каждые 5 минут.";
+const WORK_NOTE = "💼 Только чтение: бот берёт отсюда события с напоминаниями, но ничего здесь не создаёт, не меняет и не удаляет";
 
 function accountLine(kind: CalKind, who: string | null, lastSync: number, tz: number): string {
   const label = `${KIND_ICON[kind]} <b>${cap(KIND_LABEL[kind])}:</b>`;

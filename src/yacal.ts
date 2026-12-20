@@ -7,7 +7,7 @@ import { buildICS, newUid, parseICS, patchICS, toInstances } from "./ical.ts";
 import { planReminders } from "./remind.ts";
 import type { Store } from "./store.ts";
 import { DAY } from "./time.ts";
-import { targetKind } from "./google.ts";
+import { targetKind, writable } from "./google.ts";
 import type { CalKind, Item, NewReminder, YandexAccount } from "./types.ts";
 
 const MAX_CHECKS = 3;
@@ -94,7 +94,7 @@ export class YandexSync {
     const acc: YandexAccount = { chatId, kind, login, password: await this.vault.encrypt(pass), calUrl: cal.url, calName: cal.name, lastSync: now };
     await this.store.saveYandex(acc, now);
     const pulled = await this.pull(acc);
-    await this.store.markFuturePush(chatId, now, "y", kind);
+    if (writable(kind)) await this.store.markFuturePush(chatId, now, "y", kind);
     const pushed = await this.pushPending(chatId, 15);
     return { ok: true, calName: cal.name, pulled, pushed };
   }
@@ -123,13 +123,13 @@ export class YandexSync {
       try {
         // Запись перенесли между личным и рабочим: убираем событие из старого календаря.
         if (linked && linked !== kind) {
-          const old = await account(it.chatId, linked);
+          const old = writable(linked) ? await account(it.chatId, linked) : null;
           if (old && it.yHref) await this.guard(old.acc, () => old.dav.delete(it.yHref!));
           it.yId = null;
           it.yHref = null;
           await this.store.setYandexLink(it.id, null, null, "push", null);
         }
-        const a = await account(it.chatId, kind);
+        const a = writable(kind) ? await account(it.chatId, kind) : null;
         if (!a) {
           await this.store.setYandexLink(it.id, it.yId ?? null, it.yHref ?? null, null, linked);
           continue;
