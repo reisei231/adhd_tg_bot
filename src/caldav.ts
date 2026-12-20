@@ -1,4 +1,4 @@
-// Минимальный CalDAV-клиент (RFC 4791) для caldav.yandex.ru: вход по логину и паролю приложения.
+// Минимальный CalDAV-клиент (RFC 4791) для Яндекса и iCloud: вход по логину и паролю приложения.
 
 export class CalDavError extends Error {
   status: number;
@@ -70,13 +70,26 @@ export class CalDav {
     return href.startsWith("http") ? href : `${this.base}${href.startsWith("/") ? "" : "/"}${href}`;
   }
 
+  /** href из ответа — относительно адреса запроса (у iCloud календари живут на другом сервере, pNN-caldav.icloud.com). */
+  private resolve(href: string, from: string): string {
+    return href ? new URL(href, this.abs(from)).href : "";
+  }
+
+  /** Запрос с переходами по редиректам вручную: fetch не передаёт пароль на другой сервер. */
+  private async send(method: string, url: string, headers: Record<string, string>, body?: string): Promise<Response> {
+    let target = this.abs(url);
+    for (let hop = 0; ; hop++) {
+      const res = await fetch(target, { method, headers: { Authorization: this.auth, "User-Agent": "adhd-bot/1.0 (CalDAV)", ...headers }, body, redirect: "manual" });
+      const loc = res.headers.get("Location");
+      if (res.status < 300 || res.status >= 400 || !loc || hop >= 3) return res;
+      const next = new URL(loc, target);
+      if (next.protocol !== "https:" && new URL(target).protocol === "https:") return res; // не уходим с https
+      target = next.href;
+    }
+  }
+
   private async req(method: string, url: string, body?: string, headers: Record<string, string> = {}): Promise<Response> {
-    const res = await fetch(this.abs(url), {
-      method,
-      headers: { Authorization: this.auth, ...(body ? { "Content-Type": "application/xml; charset=utf-8" } : {}), ...headers },
-      body,
-      redirect: "follow",
-    });
+    const res = await this.send(method, url, { ...(body ? { "Content-Type": "application/xml; charset=utf-8" } : {}), ...headers }, body);
     if (res.status >= 400) {
       const text = await res.text().catch(() => "");
       throw new CalDavError(res.status, `caldav ${method} ${url}: ${res.status} ${text.slice(0, 200)}`);
@@ -88,16 +101,16 @@ export class CalDav {
     const body = `<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop>${props}</d:prop></d:propfind>`;
     const res = await this.req("PROPFIND", url, body, { Depth: depth });
-    return parseMultistatus(await res.text());
+    return parseMultistatus(await res.text()).map((r) => ({ ...r, href: this.resolve(r.href, url) }));
   }
 
   /** Находит календари пользователя, где можно хранить события. */
   async calendars(): Promise<CalendarInfo[]> {
     const [root] = await this.propfind("/", "0", "<d:current-user-principal/>");
-    const principal = first(root?.props ?? "", "href");
+    const principal = this.resolve(first(root?.props ?? "", "href"), "/");
     if (!principal) throw new CalDavError(500, "caldav: не нашёл current-user-principal");
     const [p] = await this.propfind(principal, "0", "<c:calendar-home-set/>");
-    const home = first(p?.props ?? "", "href");
+    const home = this.resolve(first(p?.props ?? "", "href"), principal);
     if (!home) throw new CalDavError(500, "caldav: не нашёл calendar-home-set");
     const list = await this.propfind(home, "1", "<d:displayname/><d:resourcetype/><c:supported-calendar-component-set/>");
     return list
@@ -106,7 +119,7 @@ export class CalDav {
         const comps = tags(r.props, "supported-calendar-component-set")[0];
         return comps === undefined || /name="VEVENT"/i.test(comps);
       })
-      .map((r) => ({ url: this.abs(r.href), name: first(r.props, "displayname") }));
+      .map((r) => ({ url: r.href, name: first(r.props, "displayname") }));
   }
 
   /** События в окне. Просим сервер развернуть повторы (expand); если не развернёт — развернём сами. */
@@ -119,7 +132,7 @@ export class CalDav {
 </c:calendar-query>`;
     const res = await this.req("REPORT", calUrl, body, { Depth: "1" });
     return parseMultistatus(await res.text())
-      .map((r) => ({ href: this.abs(r.href), etag: first(r.props, "getetag"), data: first(r.props, "calendar-data") }))
+      .map((r) => ({ href: this.resolve(r.href, calUrl), etag: first(r.props, "getetag"), data: first(r.props, "calendar-data") }))
       .filter((r) => r.data.includes("BEGIN:VCALENDAR"));
   }
 
@@ -138,7 +151,7 @@ export class CalDav {
     const headers: Record<string, string> = { "Content-Type": "text/calendar; charset=utf-8" };
     if (opts.etag) headers["If-Match"] = opts.etag;
     if (opts.create) headers["If-None-Match"] = "*";
-    await fetch(this.abs(href), { method: "PUT", headers: { Authorization: this.auth, ...headers }, body: ics }).then(async (res) => {
+    await this.send("PUT", href, headers, ics).then(async (res) => {
       if (res.status >= 400) throw new CalDavError(res.status, `caldav PUT ${href}: ${res.status} ${(await res.text().catch(() => "")).slice(0, 200)}`);
     });
   }

@@ -10,8 +10,8 @@ import { LLM, STT } from "./yandex.ts";
 import { GoogleApi, Vault } from "./gapi.ts";
 import { GoogleRevoked, GoogleSync, type ConnectResult } from "./google.ts";
 import { zoneOffset } from "./gsync.ts";
-import { homePage, privacyPage, yandexDone, yandexForm } from "./pages.ts";
-import { YandexRevoked, YandexSync, type YandexConnect } from "./yacal.ts";
+import { davDone, davForm, homePage, privacyPage } from "./pages.ts";
+import { ICLOUD, YANDEX, YandexRevoked, YandexSync, type DavProvider, type YandexConnect } from "./yacal.ts";
 
 export interface BotEnv {
   DB: D1Database;
@@ -35,6 +35,7 @@ export interface BotEnv {
   GOOGLE_API_BASE?: string;
   PUBLIC_URL?: string; // адрес воркера, если он не совпадает с адресом запроса
   YANDEX_CALDAV_BASE?: string; // для локальной проверки; по умолчанию https://caldav.yandex.ru
+  ICLOUD_CALDAV_BASE?: string; // для локальной проверки; по умолчанию https://caldav.icloud.com
 }
 
 const GOOGLE_SYNC_EVERY = 5 * MINUTE;
@@ -91,7 +92,8 @@ export class Bot {
     if (url.pathname === "/tg") return this.webhook(req);
     if (url.pathname === "/oauth/google") return this.oauthCallback(url);
     if (url.pathname === "/privacy") return privacyPage();
-    if (url.pathname === "/yandex/connect") return this.yandexConnectPage(req, url);
+    if (url.pathname === "/yandex/connect") return this.davConnectPage(YANDEX, req, url);
+    if (url.pathname === "/icloud/connect") return this.davConnectPage(ICLOUD, req, url);
     if (url.pathname === "/") return homePage();
     if (url.pathname === "/setup") return this.setup(url);
     return new Response("ok");
@@ -223,7 +225,10 @@ export class Bot {
       case "/google":
         return this.googleStatus(user);
       case "/yandex":
-        return this.yandexStatus(user);
+        return this.davStatus(YANDEX, user);
+      case "/icloud":
+      case "/iphone":
+        return this.davStatus(ICLOUD, user);
       case "/add":
       case "/remove":
       case "/users":
@@ -347,11 +352,12 @@ export class Bot {
         console.error("google push:", e);
       }
     }
-    if (user.yandex) {
+    for (const pv of [YANDEX, ICLOUD]) {
+      if (!(pv === YANDEX ? user.yandex : user.icloud)) continue;
       try {
-        await this.store.markPush(user.chatId, ids, "y");
-        const y = await this.yandex();
-        if (y) await y.pushPending(user.chatId, 10);
+        await this.store.markPush(user.chatId, ids, pv.p);
+        const d = await this.dav(pv);
+        if (d) await d.pushPending(user.chatId, 10);
       } catch (e) {
         await this.calendarFailed(user.chatId, e);
       }
@@ -410,19 +416,13 @@ export class Bot {
         return;
       }
 
-      case "g":
-      case "y": {
-        const isG = op === "g";
-        const svc = isG ? await this.google() : await this.yandex();
-        if (!svc) return this.tg.answerCallback(q.id);
+      case "g": {
+        const g = await this.google();
+        if (!g) return this.tg.answerCallback(q.id);
         if (arg === "off" && isCalKind(arg2)) {
-          await svc.disconnect(chatId, arg2);
+          await g.disconnect(chatId, arg2);
           await this.tg.answerCallback(q.id, "Отключено");
-          const head = isG
-            ? `🔌 <b>Отключил ${KIND_LABEL[arg2]} Google Календарь</b>\nСобытия из него убрал из бота, доступ отозвал.`
-            : `🔌 <b>Отключил ${KIND_LABEL[arg2]} Яндекс Календарь</b>\nСобытия из него убрал из бота, пароль удалил из базы. ` +
-              `Сам пароль приложения можно удалить в <a href="https://id.yandex.ru/security/app-passwords">Яндекс ID</a>.`;
-          const panel = isG ? await this.googlePanel(user, head) : await this.yandexPanel(user, head);
+          const panel = await this.googlePanel(user, `🔌 <b>Отключил ${KIND_LABEL[arg2]} Google Календарь</b>\nСобытия из него убрал из бота, доступ отозвал.`);
           await this.tg.edit(chatId, msg.message_id, panel.text, panel.keyboard);
           return;
         }
@@ -430,20 +430,43 @@ export class Bot {
           await this.tg.answerCallback(q.id, "Синхронизирую…");
           const total = { created: 0, updated: 0, removed: 0 };
           try {
-            if (isG) {
-              const g = svc as GoogleSync;
-              await g.pushPending(chatId, 20);
-              for (const acc of await this.store.googleAccounts(chatId)) addStats(total, await g.pull(acc));
-            } else {
-              const y = svc as YandexSync;
-              await y.pushPending(chatId, 20);
-              for (const acc of await this.store.yandexAccounts(chatId)) addStats(total, await y.pull(acc));
-            }
+            await g.pushPending(chatId, 20);
+            for (const acc of await this.store.googleAccounts(chatId)) addStats(total, await g.pull(acc));
           } catch (e) {
             await this.calendarFailed(chatId, e);
           }
-          const head = `🔄 <b>Синхронизировал</b>\nНовых событий: ${total.created} · изменилось: ${total.updated} · удалено: ${total.removed}`;
-          const panel = isG ? await this.googlePanel(user, head) : await this.yandexPanel(user, head);
+          const panel = await this.googlePanel(user, syncHead(total));
+          await this.tg.edit(chatId, msg.message_id, panel.text, panel.keyboard);
+          return;
+        }
+        return this.tg.answerCallback(q.id);
+      }
+
+      case "y":
+      case "i": {
+        const pv = op === "y" ? YANDEX : ICLOUD;
+        const d = await this.dav(pv);
+        if (!d) return this.tg.answerCallback(q.id);
+        if (arg === "off" && isCalKind(arg2)) {
+          await d.disconnect(chatId, arg2);
+          await this.tg.answerCallback(q.id, "Отключено");
+          const head =
+            `🔌 <b>Отключил ${KIND_LABEL[arg2]} ${pv.name}</b>\nСобытия из него убрал из бота, пароль удалил из базы. ` +
+            `Сам пароль приложения можно удалить <a href="${pv.passwordsUrl}">в настройках аккаунта</a>.`;
+          const panel = await this.davPanel(pv, user, head);
+          await this.tg.edit(chatId, msg.message_id, panel.text, panel.keyboard);
+          return;
+        }
+        if (arg === "sync") {
+          await this.tg.answerCallback(q.id, "Синхронизирую…");
+          const total = { created: 0, updated: 0, removed: 0 };
+          try {
+            await d.pushPending(chatId, 20);
+            for (const acc of await this.store.davAccounts(pv.p, chatId)) addStats(total, await d.pull(acc));
+          } catch (e) {
+            await this.calendarFailed(chatId, e);
+          }
+          const panel = await this.davPanel(pv, user, syncHead(total));
           await this.tg.edit(chatId, msg.message_id, panel.text, panel.keyboard);
           return;
         }
@@ -535,11 +558,12 @@ export class Bot {
         await g.pull(acc).catch((e) => this.googleFailed(acc.chatId, e));
       }
     }
-    const y = await this.yandex();
-    if (y) {
-      await y.pushPending(null, 4).catch((e) => console.error("yandex push:", e));
-      for (const acc of await this.store.staleYandex(now - GOOGLE_SYNC_EVERY + MINUTE / 2, 1)) {
-        await y.pull(acc).catch((e) => this.calendarFailed(acc.chatId, e));
+    for (const pv of [YANDEX, ICLOUD]) {
+      const d = await this.dav(pv);
+      if (!d) continue;
+      await d.pushPending(null, 3).catch((e) => console.error(`${pv.source} push:`, e));
+      for (const acc of await this.store.staleDav(pv.p, now - GOOGLE_SYNC_EVERY + MINUTE / 2, 1)) {
+        await d.pull(acc).catch((e) => this.calendarFailed(acc.chatId, e));
       }
     }
 
@@ -676,59 +700,63 @@ export class Bot {
     return htmlPage("Готово!", `${cap(KIND_LABEL[r.kind])} Google Календарь подключён. Можно вернуться в Telegram.`);
   }
 
-  // ---------- Яндекс Календарь ----------
+  // ---------- Яндекс Календарь и iCloud (CalDAV) ----------
 
-  private async yandex(): Promise<YandexSync | null> {
+  private async dav(pv: DavProvider): Promise<YandexSync | null> {
     const vault = this.vault();
     if (!vault) return null;
-    return new YandexSync(this.env.YANDEX_CALDAV_BASE || "https://caldav.yandex.ru", await vault, this.store, () => this.now());
+    const base = pv === YANDEX ? this.env.YANDEX_CALDAV_BASE : this.env.ICLOUD_CALDAV_BASE;
+    return new YandexSync(base || pv.base, await vault, this.store, () => this.now(), pv);
   }
 
-  private async yandexStatus(user: UserRow): Promise<void> {
+  private async davStatus(pv: DavProvider, user: UserRow): Promise<void> {
     if (!this.vault()) {
-      await this.tg.send(user.chatId, "📆 Яндекс Календарь пока не настроен на этом боте.");
+      await this.tg.send(user.chatId, `📆 ${pv.name} пока не настроен на этом боте.`);
       return;
     }
-    const panel = await this.yandexPanel(user);
+    const panel = await this.davPanel(pv, user);
     await this.tg.send(user.chatId, panel.text, panel.keyboard);
   }
 
-  private async yandexPanel(user: UserRow, head = "📆 <b>Яндекс Календарь</b>"): Promise<{ text: string; keyboard: Keyboard }> {
+  private async davPanel(pv: DavProvider, user: UserRow, head = `📆 <b>${pv.name}</b>`): Promise<{ text: string; keyboard: Keyboard }> {
     const vault = (await this.vault())!;
-    const accs = await this.store.yandexAccounts(user.chatId);
+    const accs = await this.store.davAccounts(pv.p, user.chatId);
     const lines: string[] = [];
     const buttons = [];
     for (const k of CAL_KINDS) {
       const a = accs.find((x) => x.kind === k);
       lines.push(accountLine(k, a ? a.login : null, a?.lastSync ?? 0, user.tz));
       if (a) {
-        buttons.push({ text: `🔌 Отключить ${KIND_LABEL[k]}`, callback_data: `y:off:${k}` });
+        buttons.push({ text: `🔌 Отключить ${KIND_LABEL[k]}`, callback_data: `${pv.p}:off:${k}` });
       } else {
         const state = await vault.signState(user.chatId, this.now() + 30 * MINUTE, k);
-        buttons.push({ text: `🔗 Подключить ${KIND_LABEL[k]}`, url: `${this.origin}/yandex/connect?s=${encodeURIComponent(state)}` });
+        buttons.push({ text: `🔗 Подключить ${KIND_LABEL[k]}`, url: `${this.origin}/${pv.source}/connect?s=${encodeURIComponent(state)}` });
       }
     }
     let text = `${head}\n\n${lines.join("\n")}\n\n${CALENDAR_HINT}`;
     if (accs.length < CAL_KINDS.length) {
       text +=
-        "\n\n<i>Для подключения нужен пароль приложения «Календарь (CalDAV)» — не основной пароль от Яндекса. " +
-        "Его вводят на странице по кнопке, а не в чат. Ссылки действуют 30 минут.</i>";
+        pv === ICLOUD
+          ? "\n\n<i>Подойдёт календарь, который на iPhone синхронизируется с iCloud. Нужен пароль приложения Apple — не основной пароль от Apple ID. "
+          : "\n\n<i>Нужен пароль приложения «Календарь (CalDAV)» — не основной пароль от Яндекса. ";
+      text += "Его вводят на странице по кнопке, а не в чат. Ссылки действуют 30 минут.</i>";
     }
     const rows = [buttons];
-    if (accs.length) rows.push([{ text: "🔄 Синхронизировать", callback_data: "y:sync" }]);
+    if (accs.length) rows.push([{ text: "🔄 Синхронизировать", callback_data: `${pv.p}:sync` }]);
     return { text, keyboard: { inline_keyboard: rows } };
   }
 
   /** Форма ввода логина и пароля приложения (GET) и подключение (POST). */
-  private async yandexConnectPage(req: Request, url: URL): Promise<Response> {
+  private async davConnectPage(pv: DavProvider, req: Request, url: URL): Promise<Response> {
     const vault = this.vault();
-    if (!vault) return htmlPage("Не настроено", "Яндекс Календарь на этом боте не настроен.");
+    if (!vault) return htmlPage("Не настроено", `${pv.name} на этом боте не настроен.`);
     const v = await vault;
+    const stale = () => htmlPage("Ссылка устарела", `Получи новую командой ${pv.cmd} в боте.`);
     if (req.method !== "POST") {
       const state = url.searchParams.get("s") ?? "";
       const st = await v.readState(state, this.now());
-      if (!st) return htmlPage("Ссылка устарела", "Получи новую командой /yandex в боте.");
-      return yandexForm(state, kindOf(st.extra));
+      if (!st) return stale();
+      return davForm(pv.source, state, kindOf(st.extra));
     }
     const form = await req.formData().catch(() => null);
     const state = String(form?.get("s") ?? "");
@@ -737,42 +765,43 @@ export class Bot {
     const st = await v.readState(state, this.now());
     const chatId = st?.chatId ?? null;
     const kind = kindOf(st?.extra);
-    if (chatId === null || !(await this.isAllowed(chatId)) || !(await this.store.user(chatId))) {
-      return htmlPage("Ссылка устарела", "Получи новую командой /yandex в боте.");
-    }
-    if (!login || !password) return yandexForm(state, kind, "Заполни логин и пароль приложения.", login);
-    const y = (await this.yandex())!;
+    if (chatId === null || !(await this.isAllowed(chatId)) || !(await this.store.user(chatId))) return stale();
+    if (!login || !password) return davForm(pv.source, state, kind, "Заполни логин и пароль приложения.", login);
+    const d = (await this.dav(pv))!;
     let r: YandexConnect;
     try {
-      r = await y.connect(chatId, kind, login, password);
+      r = await d.connect(chatId, kind, login, password);
     } catch (e) {
-      console.error("yandex connect:", e);
+      console.error(`${pv.source} connect:`, e);
       r = { ok: false, reason: "network" };
     }
     if (!r.ok) {
       const why = {
-        auth: "Яндекс не принял логин или пароль. Проверь логин и что это пароль приложения для календаря (CalDAV), а не основной.",
+        auth:
+          pv === ICLOUD
+            ? "Apple не принял логин или пароль. Логин — это почта Apple ID, а пароль — пароль приложения (вида xxxx-xxxx-xxxx-xxxx), а не основной."
+            : "Яндекс не принял логин или пароль. Проверь логин и что это пароль приложения для календаря (CalDAV), а не основной.",
         nocal: "Не нашёл в аккаунте календарь для событий.",
-        network: "Не получилось связаться с Яндексом. Попробуй ещё раз через минуту.",
+        network: `Не получилось связаться с ${pv === ICLOUD ? "iCloud" : "Яндексом"}. Попробуй ещё раз через минуту.`,
       }[r.reason];
-      return yandexForm(state, kind, why, login);
+      return davForm(pv.source, state, kind, why, login);
     }
     const facts = [
       r.calName ? `Календарь: ${esc(r.calName)}` : "",
       kind === "work" ? WORK_NOTE : "Сюда пойдут личные дела и встречи",
-      `Из Яндекса на 2 недели вперёд: <b>${r.pulled.created}</b> ${plural(r.pulled.created, "событие", "события", "событий")}`,
-      r.pushed ? `В Яндекс отправил: <b>${r.pushed}</b> ${plural(r.pushed, "дело", "дела", "дел")}` : "",
+      `Из ${pv === ICLOUD ? "iCloud" : "Яндекса"} на 2 недели вперёд: <b>${r.pulled.created}</b> ${plural(r.pulled.created, "событие", "события", "событий")}`,
+      r.pushed ? `В ${pv.short} отправил: <b>${r.pushed}</b> ${plural(r.pushed, "дело", "дела", "дел")}` : "",
     ].filter(Boolean);
     await this.tg
-      .send(chatId, `✅ <b>${cap(KIND_LABEL[kind])} Яндекс Календарь подключён</b>\n\n${facts.join("\n")}\n\n<i>Дальше всё синхронизируется само каждые 5 минут.</i>`)
+      .send(chatId, `✅ <b>${cap(KIND_LABEL[kind])} ${pv.name} подключён</b>\n\n${facts.join("\n")}\n\n<i>Дальше всё синхронизируется само каждые 5 минут.</i>`)
       .catch((e) => console.error("tg:", e));
-    return yandexDone(kind);
+    return davDone(pv.source, kind);
   }
 
   private async calendarFailed(chatId: number, e: unknown): Promise<void> {
     if (e instanceof YandexRevoked) {
       await this.tg
-        .send(chatId, `🔌 ${cap(KIND_LABEL[e.kind])} Яндекс Календарь не принимает пароль — похоже, его удалили или сменили.\nПодключить заново — /yandex`)
+        .send(chatId, `🔌 ${cap(KIND_LABEL[e.kind])} ${e.provider.name} не принимает пароль — похоже, его удалили или сменили.\nПодключить заново — ${e.provider.cmd}`)
         .catch(() => {});
       return;
     }
@@ -822,6 +851,9 @@ function accountLine(kind: CalKind, who: string | null, lastSync: number, tz: nu
   if (who === null) return `${label} <i>не подключён</i>`;
   return `${label} ${esc(who)}${lastSync ? ` · <i>синхр. в ${fmtTime(lastSync, tz)}</i>` : ""}`;
 }
+
+const syncHead = (t: { created: number; updated: number; removed: number }) =>
+  `🔄 <b>Синхронизировал</b>\nНовых событий: ${t.created} · изменилось: ${t.updated} · удалено: ${t.removed}`;
 
 function addStats(total: { created: number; updated: number; removed: number }, r: { created: number; updated: number; removed: number }): void {
   total.created += r.created;

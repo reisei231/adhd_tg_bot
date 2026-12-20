@@ -4,7 +4,11 @@
 import { isCalKind, type CalKind, type DueReminder, type GoogleAccount, type Item, type NewReminder, type Reminder, type UserRow, type YandexAccount } from "./types.ts";
 
 /** Какой внешний календарь: g — Google, y — Яндекс (префикс колонок g_* / y_*). */
-export type Ext = "g" | "y";
+export type Ext = "g" | "y" | "i";
+/** Календари по CalDAV: y — Яндекс, i — iCloud. */
+export type DavP = "y" | "i";
+const DAV_TABLE: Record<DavP, string> = { y: "yandex_accounts", i: "icloud_accounts" };
+const DAV_SOURCE: Record<DavP, string> = { y: "yandex", i: "icloud" };
 
 type Row = Record<string, unknown>;
 
@@ -12,8 +16,8 @@ const toSec = (ms: number | null) => (ms === null ? null : Math.floor(ms / 1000)
 const toMs = (s: unknown) => (s === null || s === undefined ? null : Number(s) * 1000);
 const numOrNull = (v: unknown) => (v === null || v === undefined ? null : Number(v));
 
-const ITEM_COLS = "id, chat_id, type, title, start_at, all_day, duration_min, travel_min, recurrence, status, source, g_id, g_state, y_id, y_href, y_state, cal, g_cal, y_cal";
-const USER_COLS = "chat_id, first_name, tz_offset_min, digest_min, EXISTS (SELECT 1 FROM google_accounts g WHERE g.chat_id = users.chat_id) AS google, EXISTS (SELECT 1 FROM yandex_accounts y WHERE y.chat_id = users.chat_id) AS yandex";
+const ITEM_COLS = "id, chat_id, type, title, start_at, all_day, duration_min, travel_min, recurrence, status, source, g_id, g_state, y_id, y_href, y_state, cal, g_cal, y_cal, i_id, i_href, i_state, i_cal";
+const USER_COLS = "chat_id, first_name, tz_offset_min, digest_min, EXISTS (SELECT 1 FROM google_accounts g WHERE g.chat_id = users.chat_id) AS google, EXISTS (SELECT 1 FROM yandex_accounts y WHERE y.chat_id = users.chat_id) AS yandex, EXISTS (SELECT 1 FROM icloud_accounts a WHERE a.chat_id = users.chat_id) AS icloud";
 
 function itemFromRow(r: Row): Item {
   return {
@@ -36,6 +40,10 @@ function itemFromRow(r: Row): Item {
     cal: isCalKind(r.cal) ? r.cal : "personal",
     gCal: isCalKind(r.g_cal) ? r.g_cal : null,
     yCal: isCalKind(r.y_cal) ? r.y_cal : null,
+    iId: (r.i_id as string | null) ?? null,
+    iHref: (r.i_href as string | null) ?? null,
+    iState: (r.i_state as string | null) ?? null,
+    iCal: isCalKind(r.i_cal) ? r.i_cal : null,
   };
 }
 
@@ -96,10 +104,10 @@ export class Store {
   private insertItem(it: Item, now: number): D1PreparedStatement {
     return this.db
       .prepare(
-        `INSERT OR IGNORE INTO items (chat_id, type, title, start_at, all_day, duration_min, travel_min, recurrence, status, created_at, source, g_id, g_state, y_id, y_href, y_state, cal, g_cal, y_cal)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT OR IGNORE INTO items (chat_id, type, title, start_at, all_day, duration_min, travel_min, recurrence, status, created_at, source, g_id, g_state, y_id, y_href, y_state, cal, g_cal, y_cal, i_id, i_href, i_state, i_cal)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .bind(it.chatId, it.type, it.title, toSec(it.start), it.allDay ? 1 : 0, it.durationMin, it.travelMin, it.recurrence || null, toSec(now), it.source ?? "bot", it.gId ?? null, it.gState ?? null, it.yId ?? null, it.yHref ?? null, it.yState ?? null, it.cal ?? "personal", it.gCal ?? null, it.yCal ?? null);
+      .bind(it.chatId, it.type, it.title, toSec(it.start), it.allDay ? 1 : 0, it.durationMin, it.travelMin, it.recurrence || null, toSec(now), it.source ?? "bot", it.gId ?? null, it.gState ?? null, it.yId ?? null, it.yHref ?? null, it.yState ?? null, it.cal ?? "personal", it.gCal ?? null, it.yCal ?? null, it.iId ?? null, it.iHref ?? null, it.iState ?? null, it.iCal ?? null);
   }
 
   async createItem(it: Item, now: number): Promise<Item> {
@@ -298,61 +306,53 @@ export class Store {
       .run();
   }
 
-  async setYandexLink(id: number, yId: string | null, yHref: string | null, yState: string | null, yCal: CalKind | null): Promise<void> {
+  /** Связь с событием в календаре по CalDAV (p: y — Яндекс, i — iCloud). */
+  async setDavLink(p: DavP, id: number, extId: string | null, href: string | null, state: string | null, cal: CalKind | null): Promise<void> {
     await this.db
-      .prepare("UPDATE items SET y_id = ?, y_href = ?, y_state = ?, y_cal = ? WHERE id = ?")
-      .bind(yId, yId ? yHref : null, yState, yId ? yCal : null, id)
+      .prepare(`UPDATE items SET ${p}_id = ?, ${p}_href = ?, ${p}_state = ?, ${p}_cal = ? WHERE id = ?`)
+      .bind(extId, href, state, extId ? cal : null, id)
       .run();
   }
 
-  /** href событий из Яндекса (у новых записей они известны только после загрузки). */
-  async setYandexHrefs(pairs: { id: number; href: string }[]): Promise<void> {
-    if (pairs.length === 0) return;
-    const stmt = this.db.prepare("UPDATE items SET y_href = ? WHERE id = ?");
-    await this.db.batch(pairs.map((x) => stmt.bind(x.href, x.id)));
-  }
-
-  async yandexAccount(chatId: number, kind: CalKind): Promise<YandexAccount | null> {
-    const r = await this.db.prepare("SELECT * FROM yandex_accounts WHERE chat_id = ? AND kind = ?").bind(chatId, kind).first<Row>();
+  async davAccount(p: DavP, chatId: number, kind: CalKind): Promise<YandexAccount | null> {
+    const r = await this.db.prepare(`SELECT * FROM ${DAV_TABLE[p]} WHERE chat_id = ? AND kind = ?`).bind(chatId, kind).first<Row>();
     return r ? yandexFromRow(r) : null;
   }
 
-  async yandexAccounts(chatId: number): Promise<YandexAccount[]> {
-    const { results } = await this.db.prepare("SELECT * FROM yandex_accounts WHERE chat_id = ? ORDER BY kind").bind(chatId).all<Row>();
+  async davAccounts(p: DavP, chatId: number): Promise<YandexAccount[]> {
+    const { results } = await this.db.prepare(`SELECT * FROM ${DAV_TABLE[p]} WHERE chat_id = ? ORDER BY kind`).bind(chatId).all<Row>();
     return results.map(yandexFromRow);
   }
 
-  async staleYandex(before: number, limit: number): Promise<YandexAccount[]> {
+  async staleDav(p: DavP, before: number, limit: number): Promise<YandexAccount[]> {
     const { results } = await this.db
-      .prepare("SELECT * FROM yandex_accounts WHERE last_sync < ? ORDER BY last_sync LIMIT ?")
+      .prepare(`SELECT * FROM ${DAV_TABLE[p]} WHERE last_sync < ? ORDER BY last_sync LIMIT ?`)
       .bind(toSec(before), limit)
       .all<Row>();
     return results.map(yandexFromRow);
   }
 
-  async saveYandex(a: YandexAccount, now: number): Promise<void> {
+  async saveDav(p: DavP, a: YandexAccount, now: number): Promise<void> {
     await this.db
       .prepare(
-        `INSERT INTO yandex_accounts (chat_id, kind, login, password, cal_url, cal_name, last_sync, connected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO ${DAV_TABLE[p]} (chat_id, kind, login, password, cal_url, cal_name, last_sync, connected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (chat_id, kind) DO UPDATE SET login = excluded.login, password = excluded.password, cal_url = excluded.cal_url,
-           cal_name = excluded.cal_name, last_sync = excluded.last_sync`,
+           cal_name = excluded.cal_name, last_sync = excluded.last_sync, connected_at = excluded.connected_at`,
       )
       .bind(a.chatId, a.kind, a.login, a.password, a.calUrl, a.calName, toSec(a.lastSync), toSec(now))
       .run();
   }
 
-  async touchYandex(chatId: number, kind: CalKind, now: number): Promise<void> {
-    await this.db.prepare("UPDATE yandex_accounts SET last_sync = ? WHERE chat_id = ? AND kind = ?").bind(toSec(now), chatId, kind).run();
+  async touchDav(p: DavP, chatId: number, kind: CalKind, now: number): Promise<void> {
+    await this.db.prepare(`UPDATE ${DAV_TABLE[p]} SET last_sync = ? WHERE chat_id = ? AND kind = ?`).bind(toSec(now), chatId, kind).run();
   }
 
-  async removeYandex(chatId: number, kind: CalKind): Promise<void> {
-    await this.db.batch(this.unlinkStmts("yandex", "y", chatId, kind));
+  async removeDav(p: DavP, chatId: number, kind: CalKind): Promise<void> {
+    await this.db.batch(this.unlinkStmts(DAV_SOURCE[p], DAV_TABLE[p], p, chatId, kind));
   }
 
-  /** Отключение аккаунта: удалить его, события из него и пометки синхронизации записей, связанных с ним. */
-  private unlinkStmts(source: "google" | "yandex", p: Ext, chatId: number, kind: CalKind): D1PreparedStatement[] {
-    const table = source === "google" ? "google_accounts" : "yandex_accounts";
-    const extra = p === "y" ? ", y_href = NULL" : "";
+  private unlinkStmts(source: string, table: string, p: Ext, chatId: number, kind: CalKind): D1PreparedStatement[] {
+    const extra = p === "g" ? "" : `, ${p}_href = NULL`;
     return [
       this.db.prepare(`DELETE FROM ${table} WHERE chat_id = ? AND kind = ?`).bind(chatId, kind),
       this.db
@@ -418,14 +418,14 @@ export class Store {
 
   /** Отключение: удалить аккаунт, события из него и пометки синхронизации. */
   async removeAccount(chatId: number, kind: CalKind): Promise<void> {
-    await this.db.batch(this.unlinkStmts("google", "g", chatId, kind));
+    await this.db.batch(this.unlinkStmts("google", "google_accounts", "g", chatId, kind));
   }
 
   /** Наступившие напоминания вместе с записью и часовым поясом владельца. */
   async due(now: number, limit: number): Promise<DueReminder[]> {
     const { results } = await this.db
       .prepare(
-        `SELECT i.id, i.chat_id, i.type, i.title, i.start_at, i.all_day, i.duration_min, i.travel_min, i.recurrence, i.status, i.source, i.g_id, i.g_state, i.y_id, i.y_href, i.y_state, i.cal, i.g_cal, i.y_cal,
+        `SELECT i.id, i.chat_id, i.type, i.title, i.start_at, i.all_day, i.duration_min, i.travel_min, i.recurrence, i.status, i.source, i.g_id, i.g_state, i.y_id, i.y_href, i.y_state, i.cal, i.g_cal, i.y_cal, i.i_id, i.i_href, i.i_state, i.i_cal,
                 r.id AS r_id, r.item_id AS r_item_id, r.chat_id AS r_chat_id, r.occ_at AS r_occ_at, r.fire_at AS r_fire_at,
                 r.kind AS r_kind, r.attempt AS r_attempt, u.tz_offset_min AS tz
          FROM reminders r
@@ -461,6 +461,7 @@ function userFromRow(r: Row): UserRow {
     digestMin: Number(r.digest_min),
     google: Number(r.google) === 1,
     yandex: Number(r.yandex) === 1,
+    icloud: Number(r.icloud) === 1,
   };
 }
 

@@ -122,6 +122,7 @@ export class Telegram {
         { command: "tz", description: "Часовой пояс, например /tz +3" },
         { command: "google", description: "Google Календарь" },
         { command: "yandex", description: "Яндекс Календарь" },
+        { command: "icloud", description: "Календарь iPhone (iCloud)" },
         { command: "help", description: "Как пользоваться" },
     ];
     await this.call("setMyCommands", { commands });

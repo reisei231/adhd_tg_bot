@@ -149,3 +149,36 @@ test("логин и выбор календаря", () => {
   assert.equal(pickCalendar([{ url: "https://x/todos-1/", name: "Дела" }, { url: "https://x/events-5/", name: "Мои события" }])?.name, "Мои события");
   assert.equal(pickCalendar([]), null);
 });
+
+test("iCloud: календари на другом сервере, логин Apple ID, рабочий календарь по названию", async () => {
+  const { ICLOUD, pickCalendar } = await import("../src/yacal.ts");
+  const { CalDav } = await import("../src/caldav.ts");
+  assert.equal(ICLOUD.normalizeLogin(" Me@iCloud.com "), "me@icloud.com");
+  assert.equal(ICLOUD.normalizeLogin("me"), "me@icloud.com");
+  const seen: string[] = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: string, init: RequestInit) => {
+    seen.push(`${init.method} ${url} ${(init.headers as Record<string, string>).Authorization ? "auth" : "noauth"}`);
+    const ms = (body: string) => new Response(`<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">${body}</d:multistatus>`, { status: 207 });
+    const prop = (href: string, p: string) => `<d:response><d:href>${href}</d:href><d:propstat><d:prop>${p}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`;
+    if (url === "https://caldav.icloud.com/") return new Response("", { status: 301, headers: { Location: "https://caldav.icloud.com/root/" } });
+    if (url === "https://caldav.icloud.com/root/") return ms(prop("/", "<d:current-user-principal><d:href>/123/principal/</d:href></d:current-user-principal>"));
+    if (url === "https://caldav.icloud.com/123/principal/") return ms(prop("/123/principal/", "<c:calendar-home-set><d:href>https://p42-caldav.icloud.com:443/123/calendars/</d:href></c:calendar-home-set>"));
+    if (url === "https://p42-caldav.icloud.com/123/calendars/")
+      return ms(
+        prop("/123/calendars/home/", "<d:displayname>Дом</d:displayname><d:resourcetype><d:collection/><c:calendar/></d:resourcetype>") +
+          prop("/123/calendars/work/", "<d:displayname>Работа</d:displayname><d:resourcetype><d:collection/><c:calendar/></d:resourcetype>") +
+          prop("/123/calendars/tasks/", `<d:displayname>Напоминания</d:displayname><d:resourcetype><d:collection/><c:calendar/></d:resourcetype><c:supported-calendar-component-set><c:comp name="VTODO"/></c:supported-calendar-component-set>`),
+      );
+    return new Response("", { status: 404 });
+  }) as typeof fetch;
+  try {
+    const cals = await new CalDav("https://caldav.icloud.com", "me@icloud.com", "abcd-efgh-ijkl-mnop").calendars();
+    assert.deepEqual(cals.map((c) => c.url), ["https://p42-caldav.icloud.com/123/calendars/home/", "https://p42-caldav.icloud.com/123/calendars/work/"]);
+    assert.ok(seen.every((l) => l.endsWith(" auth")), "пароль идёт и после редиректа, и на другой сервер");
+    assert.equal(pickCalendar(cals, "personal")?.name, "Дом");
+    assert.equal(pickCalendar(cals, "work")?.name, "Работа");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
