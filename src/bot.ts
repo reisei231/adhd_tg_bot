@@ -10,6 +10,7 @@ import { LLM, STT } from "./yandex.ts";
 import { GoogleApi, Vault } from "./gapi.ts";
 import { GoogleRevoked, GoogleSync, type ConnectResult } from "./google.ts";
 import { zoneOffset } from "./gsync.ts";
+import { homePage, privacyPage } from "./pages.ts";
 
 export interface BotEnv {
   DB: D1Database;
@@ -86,6 +87,8 @@ export class Bot {
     this.origin = (this.env.PUBLIC_URL || url.origin).replace(/\/$/, "");
     if (url.pathname === "/tg") return this.webhook(req);
     if (url.pathname === "/oauth/google") return this.oauthCallback(url);
+    if (url.pathname === "/privacy") return privacyPage();
+    if (url.pathname === "/") return homePage();
     if (url.pathname === "/setup") return this.setup(url);
     return new Response("ok");
   }

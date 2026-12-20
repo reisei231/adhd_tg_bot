@@ -1,0 +1,68 @@
+// Публичные страницы: главная и политика конфиденциальности (нужны Google для публикации OAuth-приложения).
+
+const STYLE = `body{font:17px/1.6 system-ui,-apple-system,sans-serif;max-width:40rem;margin:0 auto;padding:3rem 1.5rem;color:#1f2328}
+h1{font-size:1.9rem;line-height:1.2;margin:0 0 .4rem}h2{font-size:1.15rem;margin:2rem 0 .4rem}
+.lead{color:#57606a;margin:0 0 2rem}ul{padding-left:1.2rem}li{margin:.25rem 0}a{color:#0969da}
+footer{margin-top:3rem;font-size:.9rem;color:#57606a}hr{border:0;border-top:1px solid #d0d7de;margin:2.5rem 0}
+@media(prefers-color-scheme:dark){body{background:#0d1117;color:#e6edf3}.lead,footer{color:#8d96a0}a{color:#4493f8}hr{border-color:#30363d}}`;
+
+function page(title: string, body: string): Response {
+  const html = `<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${title}</title><style>${STYLE}</style></head><body>${body}
+<footer><a href="/">Главная</a> · <a href="/privacy">Политика конфиденциальности</a></footer></body></html>`;
+  return new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "public, max-age=3600" } });
+}
+
+export function homePage(): Response {
+  return page(
+    "СДВГ-бот — календарь с умными напоминаниями",
+    `<h1>СДВГ-бот</h1>
+<p class="lead">Личный Telegram-бот: календарь и напоминания для людей с СДВГ.</p>
+<ul>
+<li>Пишешь или надиктовываешь голосом как другу — бот сам раскладывает на встречи, дела, идеи и покупки.</li>
+<li>Напоминает заранее: когда собираться и когда выходить. Не ответишь — напомнит ещё раз.</li>
+<li>Разбивает большие дела на маленькие шаги.</li>
+<li>По желанию синхронизируется с Google Календарём в обе стороны.</li>
+</ul>
+<p>Бот закрытый: пользоваться им могут только люди, которых добавил владелец.</p>`,
+  );
+}
+
+export function privacyPage(): Response {
+  return page(
+    "Политика конфиденциальности — СДВГ-бот",
+    `<h1>Политика конфиденциальности</h1>
+<p class="lead">СДВГ-бот · действует с 20 декабря 2026 года</p>
+
+<h2>Какие данные бот хранит</h2>
+<ul>
+<li>Telegram: id чата, имя и ник — чтобы отвечать и пускать только добавленных людей.</li>
+<li>Записи: названия и время встреч, дел, идей и покупок, а также запланированные напоминания.</li>
+<li>Google Календарь (только если ты его подключил): события на 2 недели вперёд, их id в Google и токены доступа. Токены хранятся в зашифрованном виде.</li>
+</ul>
+<p>Голосовые сообщения не сохраняются: они распознаются и сразу забываются. Тексты сообщений бот не хранит — только то, что из них получилось.</p>
+
+<h2>Кому передаются данные</h2>
+<ul>
+<li><b>Yandex AI Studio</b> (Yandex Cloud) — чтобы понять сообщение. Туда уходит текст сообщения и список ближайших записей, включая названия и время событий из Google Календаря, чтобы бот мог их переносить и удалять по твоей просьбе. Голосовые уходят в Yandex SpeechKit для распознавания.</li>
+<li><b>Google</b> — если ты подключил календарь: бот создаёт, меняет и удаляет события в твоём основном календаре.</li>
+<li><b>Cloudflare</b> — там работает бот и лежит его база данных.</li>
+</ul>
+<p>Данные не продаются, не используются для рекламы и не передаются никому, кроме перечисленных выше, и только для работы бота.</p>
+
+<h2>Данные Google</h2>
+<p>Бот запрашивает доступ к событиям календаря (<code>calendar.events</code>) и адрес почты, чтобы показать, какой аккаунт подключён. Данные из Google используются только для синхронизации календаря с ботом и напоминаний.</p>
+<p>The use of information received from Google APIs will adhere to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including the Limited Use requirements.</p>
+
+<h2>Как удалить данные</h2>
+<ul>
+<li>Отключить Google Календарь: команда <code>/google</code> → «Отключить». Бот отзовёт доступ и удалит события из Google у себя. Отозвать доступ можно и в <a href="https://myaccount.google.com/permissions">настройках аккаунта Google</a>.</li>
+<li>Удалить все свои данные из бота — напиши владельцу бота в Telegram.</li>
+</ul>
+
+<hr>
+<h2>Privacy Policy (English summary)</h2>
+<p>This is a private Telegram bot for calendar reminders. It stores your Telegram chat id, name and username, your events and tasks, and — only if you connect Google Calendar — your upcoming calendar events and encrypted OAuth tokens. Message text and a list of upcoming items (including Google event titles and times) are sent to Yandex AI Studio to understand requests; voice messages are sent to Yandex SpeechKit and are not stored. The bot runs on Cloudflare. Data is never sold or used for advertising. Disconnect Google Calendar any time with /google → «Отключить» or at myaccount.google.com/permissions; to delete all your data, contact the bot owner in Telegram.</p>
+<p>The use of information received from Google APIs will adhere to the Google API Services User Data Policy, including the Limited Use requirements.</p>`,
+  );
+}
