@@ -1,0 +1,23 @@
+{
+  "name": "adhd-bot",
+  "main": "./build/worker.mjs",
+  "compatibility_date": "2026-12-01",
+  "build": { "command": "npm run build" },
+  // Напоминания проверяются раз в минуту.
+  "triggers": { "crons": ["* * * * *"] },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "adhd-bot",
+      "database_id": "ВСТАВЬ_ID_ИЗ_wrangler_d1_create",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "vars": {
+    "LLM_MODELS": "qwen4-35b-a3b,deepseek-v4.1-flash",
+    // Через запятую — chat id, которым разрешено пользоваться ботом. Пусто — всем.
+    "ALLOWED_CHATS": ""
+  },
+  "observability": { "enabled": true }
+  // Секреты (не в этом файле!): wrangler secret put TG_TOKEN / TG_SECRET / YC_API_KEY / YC_FOLDER
+}

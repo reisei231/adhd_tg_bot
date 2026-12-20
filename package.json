@@ -1,0 +1,15 @@
+{
+  "name": "adhd-bot",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "build": "go run github.com/syumai/workers-go/cmd/workers-assets-gen -mode=tinygo && node scripts/wasm-exec.mjs && tinygo build -o ./build/app.wasm -target wasm -no-debug -opt=z .",
+    "dev": "wrangler dev --test-scheduled",
+    "deploy": "wrangler deploy",
+    "db:init": "wrangler d1 migrations apply adhd-bot --remote",
+    "db:init:local": "wrangler d1 migrations apply adhd-bot --local"
+  },
+  "devDependencies": {
+    "wrangler": "^4"
+  }
+}
