@@ -10,7 +10,8 @@ import { LLM, STT } from "./yandex.ts";
 import { GoogleApi, Vault } from "./gapi.ts";
 import { GoogleRevoked, GoogleSync, type ConnectResult } from "./google.ts";
 import { zoneOffset } from "./gsync.ts";
-import { homePage, privacyPage } from "./pages.ts";
+import { homePage, privacyPage, yandexDone, yandexForm } from "./pages.ts";
+import { YandexRevoked, YandexSync, type YandexConnect } from "./yacal.ts";
 
 export interface BotEnv {
   DB: D1Database;
@@ -33,6 +34,7 @@ export interface BotEnv {
   GOOGLE_TOKEN_BASE?: string;
   GOOGLE_API_BASE?: string;
   PUBLIC_URL?: string; // адрес воркера, если он не совпадает с адресом запроса
+  YANDEX_CALDAV_BASE?: string; // для локальной проверки; по умолчанию https://caldav.yandex.ru
 }
 
 const GOOGLE_SYNC_EVERY = 5 * MINUTE;
@@ -68,6 +70,7 @@ export class Bot {
   now: () => number = Date.now;
   origin = "";
   private gsync: Promise<GoogleSync | null> | null = null;
+  private vaultP: Promise<Vault> | null = null;
 
   constructor(env: BotEnv) {
     this.env = env;
@@ -88,6 +91,7 @@ export class Bot {
     if (url.pathname === "/tg") return this.webhook(req);
     if (url.pathname === "/oauth/google") return this.oauthCallback(url);
     if (url.pathname === "/privacy") return privacyPage();
+    if (url.pathname === "/yandex/connect") return this.yandexConnectPage(req, url);
     if (url.pathname === "/") return homePage();
     if (url.pathname === "/setup") return this.setup(url);
     return new Response("ok");
@@ -218,6 +222,8 @@ export class Bot {
       }
       case "/google":
         return this.googleStatus(user);
+      case "/yandex":
+        return this.yandexStatus(user);
       case "/add":
       case "/remove":
       case "/users":
@@ -326,18 +332,29 @@ export class Bot {
     if (out.length === 0) out.push("🤔 Не понял, что сделать.\nПопробуй сказать иначе — например, <i>«завтра в 10 позвонить в банк»</i>.");
 
     await this.tg.send(chatId, quote + out.join("\n\n"), createdKeyboard(made));
-    await this.syncToGoogle(user, touched);
+    await this.syncOut(user, touched);
   }
 
-  /** После правок в боте — отправить их в Google (если подключён). Ошибки не мешают ответу: cron повторит. */
-  private async syncToGoogle(user: UserRow, ids: number[]): Promise<void> {
-    if (!user.google || ids.length === 0) return;
-    try {
-      await this.store.markPush(user.chatId, ids);
-      const g = await this.google();
-      if (g) await g.pushPending(user.chatId, 10);
-    } catch (e) {
-      console.error("google push:", e);
+  /** После правок в боте — отправить их в подключённые календари. Ошибки не мешают ответу: cron повторит. */
+  private async syncOut(user: UserRow, ids: number[]): Promise<void> {
+    if (ids.length === 0) return;
+    if (user.google) {
+      try {
+        await this.store.markPush(user.chatId, ids, "g");
+        const g = await this.google();
+        if (g) await g.pushPending(user.chatId, 10);
+      } catch (e) {
+        console.error("google push:", e);
+      }
+    }
+    if (user.yandex) {
+      try {
+        await this.store.markPush(user.chatId, ids, "y");
+        const y = await this.yandex();
+        if (y) await y.pushPending(user.chatId, 10);
+      } catch (e) {
+        await this.calendarFailed(user.chatId, e);
+      }
     }
   }
 
@@ -389,7 +406,7 @@ export class Bot {
         }
         await this.tg.answerCallback(q.id, "Удалено");
         await this.tg.edit(chatId, msg.message_id, `🗑 <b>Отменено</b>\n\n${titles.join("\n")}`);
-        await this.syncToGoogle(user, ids);
+        await this.syncOut(user, ids);
         return;
       }
 
@@ -412,6 +429,36 @@ export class Bot {
             await this.tg.edit(chatId, msg.message_id, `🔄 <b>Синхронизировал</b>\n\nНовых событий: ${r.created} · изменилось: ${r.updated} · удалено: ${r.removed}`, googleKeyboard());
           } catch (e) {
             await this.googleFailed(chatId, e);
+          }
+          return;
+        }
+        return this.tg.answerCallback(q.id);
+      }
+
+      case "y": {
+        const y = await this.yandex();
+        if (!y) return this.tg.answerCallback(q.id);
+        if (arg === "off") {
+          await y.disconnect(chatId);
+          await this.tg.answerCallback(q.id, "Отключено");
+          await this.tg.edit(
+            chatId,
+            msg.message_id,
+            "🔌 <b>Яндекс Календарь отключён</b>\n\nСобытия из Яндекса убрал из бота. Пароль приложения удалён из базы — " +
+              "можешь удалить его и в <a href=\"https://id.yandex.ru/security/app-passwords\">Яндекс ID</a>. Подключить снова — /yandex",
+          );
+          return;
+        }
+        if (arg === "sync") {
+          const acc = await this.store.yandexAccount(chatId);
+          if (!acc) return this.tg.answerCallback(q.id, "Календарь не подключён");
+          await this.tg.answerCallback(q.id, "Синхронизирую…");
+          try {
+            await y.pushPending(chatId, 20);
+            const r = await y.pull(acc);
+            await this.tg.edit(chatId, msg.message_id, `🔄 <b>Синхронизировал</b>\n\nНовых событий: ${r.created} · изменилось: ${r.updated} · удалено: ${r.removed}`, yandexKeyboard());
+          } catch (e) {
+            await this.calendarFailed(chatId, e);
           }
           return;
         }
@@ -503,6 +550,13 @@ export class Bot {
         await g.pull(acc).catch((e) => this.googleFailed(acc.chatId, e));
       }
     }
+    const y = await this.yandex();
+    if (y) {
+      await y.pushPending(null, 4).catch((e) => console.error("yandex push:", e));
+      for (const acc of await this.store.staleYandex(now - GOOGLE_SYNC_EVERY + MINUTE / 2, 1)) {
+        await y.pull(acc).catch((e) => this.calendarFailed(acc.chatId, e));
+      }
+    }
 
     const utc = new Date(now);
     const users = await this.store.usersForDigest(utc.getUTCHours() * 60 + utc.getUTCMinutes());
@@ -539,10 +593,17 @@ export class Bot {
 
   // ---------- Google Календарь ----------
 
+  private vault(): Promise<Vault> | null {
+    if (!this.env.TOKEN_KEY) return null;
+    this.vaultP ??= Vault.create(this.env.TOKEN_KEY);
+    return this.vaultP;
+  }
+
   private async google(): Promise<GoogleSync | null> {
     const e = this.env;
-    if (!e.GOOGLE_CLIENT_ID || !e.GOOGLE_CLIENT_SECRET || !e.TOKEN_KEY) return null;
-    this.gsync ??= Vault.create(e.TOKEN_KEY).then((vault) => {
+    const vault = this.vault();
+    if (!e.GOOGLE_CLIENT_ID || !e.GOOGLE_CLIENT_SECRET || !vault) return null;
+    this.gsync ??= vault.then((vault) => {
       const api = new GoogleApi({
         clientId: e.GOOGLE_CLIENT_ID!,
         clientSecret: e.GOOGLE_CLIENT_SECRET!,
@@ -625,6 +686,97 @@ export class Bot {
     return htmlPage("Готово!", "Google Календарь подключён. Можно вернуться в Telegram.");
   }
 
+  // ---------- Яндекс Календарь ----------
+
+  private async yandex(): Promise<YandexSync | null> {
+    const vault = this.vault();
+    if (!vault) return null;
+    return new YandexSync(this.env.YANDEX_CALDAV_BASE || "https://caldav.yandex.ru", await vault, this.store, () => this.now());
+  }
+
+  private async yandexStatus(user: UserRow): Promise<void> {
+    const vault = this.vault();
+    if (!vault) {
+      await this.tg.send(user.chatId, "📆 Яндекс Календарь пока не настроен на этом боте.");
+      return;
+    }
+    const acc = await this.store.yandexAccount(user.chatId);
+    if (!acc) {
+      const state = await (await vault).signState(user.chatId, this.now() + 30 * MINUTE);
+      const url = `${this.origin}/yandex/connect?s=${encodeURIComponent(state)}`;
+      await this.tg.send(
+        user.chatId,
+        "📆 <b>Яндекс Календарь</b>\n\n" +
+          "После подключения дела из бота появятся в календаре, а события из календаря — в боте, с напоминаниями.\n\n" +
+          "У Яндекса нет входа «по кнопке» для календаря, поэтому нужен <b>пароль приложения</b> — отдельный пароль только для календаря. " +
+          "Основной пароль от Яндекса вводить не нужно.\n\n" +
+          "Пароль вводится на странице по кнопке, не в чат. Ссылка действует 30 минут.",
+        { inline_keyboard: [[{ text: "🔗 Подключить Яндекс Календарь", url }]] },
+      );
+      return;
+    }
+    const synced = acc.lastSync ? `последняя синхронизация в ${fmtTime(acc.lastSync, user.tz)}` : "ещё не синхронизировался";
+    await this.tg.send(
+      user.chatId,
+      `📆 <b>Яндекс Календарь подключён</b>\n\nАккаунт: ${esc(acc.login)}${acc.calName ? `\nКалендарь: ${esc(acc.calName)}` : ""}\nСинхронизация каждые 5 минут, ${synced}.`,
+      yandexKeyboard(),
+    );
+  }
+
+  /** Форма ввода логина и пароля приложения (GET) и подключение (POST). */
+  private async yandexConnectPage(req: Request, url: URL): Promise<Response> {
+    const vault = this.vault();
+    if (!vault) return htmlPage("Не настроено", "Яндекс Календарь на этом боте не настроен.");
+    const v = await vault;
+    if (req.method !== "POST") {
+      const state = url.searchParams.get("s") ?? "";
+      if ((await v.verifyState(state, this.now())) === null) return htmlPage("Ссылка устарела", "Получи новую командой /yandex в боте.");
+      return yandexForm(state);
+    }
+    const form = await req.formData().catch(() => null);
+    const state = String(form?.get("s") ?? "");
+    const login = String(form?.get("login") ?? "").trim();
+    const password = String(form?.get("password") ?? "");
+    const chatId = await v.verifyState(state, this.now());
+    if (chatId === null || !(await this.isAllowed(chatId)) || !(await this.store.user(chatId))) {
+      return htmlPage("Ссылка устарела", "Получи новую командой /yandex в боте.");
+    }
+    if (!login || !password) return yandexForm(state, "Заполни логин и пароль приложения.", login);
+    const y = (await this.yandex())!;
+    let r: YandexConnect;
+    try {
+      r = await y.connect(chatId, login, password);
+    } catch (e) {
+      console.error("yandex connect:", e);
+      r = { ok: false, reason: "network" };
+    }
+    if (!r.ok) {
+      const why = {
+        auth: "Яндекс не принял логин или пароль. Проверь логин и что это пароль приложения для календаря (CalDAV), а не основной.",
+        nocal: "Не нашёл в аккаунте календарь для событий.",
+        network: "Не получилось связаться с Яндексом. Попробуй ещё раз через минуту.",
+      }[r.reason];
+      return yandexForm(state, why, login);
+    }
+    const facts = [
+      r.calName ? `Календарь: ${esc(r.calName)}` : "",
+      `Из Яндекса на 2 недели вперёд: <b>${r.pulled.created}</b> ${plural(r.pulled.created, "событие", "события", "событий")}`,
+      r.pushed ? `В Яндекс отправил: <b>${r.pushed}</b> ${plural(r.pushed, "дело", "дела", "дел")}` : "",
+    ].filter(Boolean);
+    await this.tg
+      .send(chatId, `✅ <b>Яндекс Календарь подключён</b>\n\n${facts.join("\n")}\n\n<i>Дальше всё синхронизируется само каждые 5 минут.</i>`, yandexKeyboard())
+      .catch((e) => console.error("tg:", e));
+    return yandexDone();
+  }
+
+  private async calendarFailed(chatId: number, e: unknown): Promise<void> {
+    if (e instanceof YandexRevoked) {
+      await this.tg.send(chatId, "🔌 Яндекс Календарь не принимает пароль — похоже, его удалили или сменили.\nПодключить заново — /yandex").catch(() => {});
+      return;
+    }
+    return this.googleFailed(chatId, e);
+  }
+
   private async googleFailed(chatId: number, e: unknown): Promise<void> {
     if (e instanceof GoogleRevoked) {
       await this.tg.send(chatId, "🔌 Доступ к Google Календарю пропал — похоже, его отозвали.\nПодключить заново — /google").catch(() => {});
@@ -651,6 +803,15 @@ function firstVoice(m: TgMessage): TgVoice | undefined {
 export function parseUsername(s: string): string | null {
   const m = /^(?:https?:\/\/)?(?:t\.me\/)?@?([A-Za-z][A-Za-z0-9_]{4,31})$/.exec(s.trim());
   return m ? m[1].toLowerCase() : null;
+}
+
+function yandexKeyboard(): Keyboard {
+  return {
+    inline_keyboard: [[
+      { text: "🔄 Синхронизировать", callback_data: "y:sync" },
+      { text: "🔌 Отключить", callback_data: "y:off" },
+    ]],
+  };
 }
 
 function googleKeyboard(): Keyboard {

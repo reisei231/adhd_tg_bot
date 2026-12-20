@@ -95,6 +95,15 @@ export function applyRemote(it: Item, r: Remote): Item {
   return { ...it, title: r.title, start: r.start, allDay: r.allDay, durationMin: r.allDay ? it.durationMin : r.durationMin ?? it.durationMin };
 }
 
+/** Как запись связана с внешним календарём: id события и «есть неотправленная правка». */
+export interface Link {
+  id: (it: Item) => string | null | undefined;
+  pending: (it: Item) => boolean;
+}
+
+export const GOOGLE_LINK: Link = { id: (it) => it.gId, pending: (it) => it.gState === "push" };
+export const YANDEX_LINK: Link = { id: (it) => it.yId, pending: (it) => it.yState === "push" };
+
 export interface SyncPlan {
   create: { gId: string; remote: Remote }[]; // новые события из Google
   update: Item[]; // записи, изменённые в Google (уже с новыми полями)
@@ -107,10 +116,13 @@ export interface SyncPlan {
  * Сравнивает события из Google (окно [winStart, winEnd)) с записями бота, связанными с Google.
  * Записи, изменённые в боте и ещё не отправленные (g_state = push), не трогаем: правка в боте важнее.
  */
-export function reconcile(local: Item[], events: GEvent[], tz: number, winStart: number, winEnd: number): SyncPlan {
+export function reconcile(local: Item[], events: GEvent[], tz: number, winStart: number, winEnd: number, link: Link = GOOGLE_LINK): SyncPlan {
   const plan: SyncPlan = { create: [], update: [], remove: [], link: [], check: [] };
   const byGid = new Map<string, Item>();
-  for (const it of local) if (it.gId) byGid.set(it.gId, it);
+  for (const it of local) {
+    const id = link.id(it);
+    if (id) byGid.set(id, it);
+  }
   const seen = new Set<string>();
 
   for (const ev of events) {
@@ -122,7 +134,7 @@ export function reconcile(local: Item[], events: GEvent[], tz: number, winStart:
     const it = byGid.get(ev.id);
     if (it) {
       seen.add(ev.id);
-      if (it.status !== "active" || it.gState === "push") continue;
+      if (it.status !== "active" || link.pending(it)) continue;
       const r = fromGoogleEvent(ev, tz);
       if (!r) plan.remove.push(it);
       else if (differs(it, r)) plan.update.push(applyRemote(it, r));
@@ -138,7 +150,8 @@ export function reconcile(local: Item[], events: GEvent[], tz: number, winStart:
   }
 
   for (const it of local) {
-    if (!it.gId || seen.has(it.gId) || it.status !== "active" || it.gState === "push" || it.start === null) continue;
+    const id = link.id(it);
+    if (!id || seen.has(id) || it.status !== "active" || link.pending(it) || it.start === null) continue;
     const inWindow = it.recurrence ? true : it.start >= winStart && it.start < winEnd;
     if (inWindow) plan.check.push(it);
   }
@@ -146,7 +159,7 @@ export function reconcile(local: Item[], events: GEvent[], tz: number, winStart:
 }
 
 /** Новая запись из события Google. */
-export function itemFromRemote(chatId: number, gId: string, r: Remote): Item {
+export function itemFromRemote(chatId: number, extId: string, r: Remote, source: "google" | "yandex" = "google"): Item {
   return {
     id: 0,
     chatId,
@@ -158,9 +171,8 @@ export function itemFromRemote(chatId: number, gId: string, r: Remote): Item {
     travelMin: null,
     recurrence: "",
     status: "active",
-    source: "google",
-    gId,
-    gState: null,
+    source,
+    ...(source === "google" ? { gId: extId, gState: null } : { yId: extId, yState: null }),
   };
 }
 

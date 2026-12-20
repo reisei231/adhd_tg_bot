@@ -9,9 +9,12 @@ export interface Item {
   travelMin: number | null;
   recurrence: string; // "" | daily | weekdays | weekly | nth:Д:Н
   status: string; // active | done | deleted
-  source?: string; // bot | google — где запись появилась
+  source?: string; // bot | google | yandex — где запись появилась
   gId?: string | null; // id события в Google Календаре
   gState?: string | null; // "push" — изменение ещё не отправлено в Google
+  yId?: string | null; // id события в Яндекс Календаре (UID или "UID|время" для экземпляра серии)
+  yHref?: string | null; // адрес файла события на CalDAV-сервере
+  yState?: string | null; // "push" — изменение ещё не отправлено в Яндекс
 }
 
 export interface Reminder {
@@ -37,6 +40,16 @@ export interface UserRow {
   tz: number; // минуты от UTC
   digestMin: number;
   google: boolean; // подключён Google Календарь
+  yandex: boolean; // подключён Яндекс Календарь
+}
+
+export interface YandexAccount {
+  chatId: number;
+  login: string;
+  password: string; // пароль приложения, зашифрован
+  calUrl: string; // адрес календаря на caldav.yandex.ru
+  calName: string;
+  lastSync: number; // мс UTC
 }
 
 export interface GoogleAccount {
